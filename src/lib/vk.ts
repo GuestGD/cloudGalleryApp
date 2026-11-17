@@ -24,6 +24,13 @@ export class FloodControlError extends Error {
   }
 }
 
+export class TooManyRequestsError extends Error {
+  constructor(msg: string) {
+    super(msg);
+    this.name = "TooManyRequestsError";
+  }
+}
+
 function encodeForm(params: Record<string, string | number>): string {
   return Object.entries(params)
     .map(
@@ -49,6 +56,10 @@ export async function vkCall<T = any>(
     body,
   });
 
+  if (!resp.ok) {
+    throw new Error("VK HTTP Error: " + resp.status);
+  }
+
   const json = await resp.json();
   if (json.error) {
     const code = Number(json.error.error_code ?? 0);
@@ -56,9 +67,34 @@ export async function vkCall<T = any>(
     if (code === 9) {
       throw new FloodControlError(msg);
     }
+    if (code === 6) {
+      throw new TooManyRequestsError(msg);
+    }
     throw new Error(msg);
   }
   return json.response as T;
+}
+
+export async function vkCallWithRetry<T = any>(
+  token: string,
+  method: string,
+  params: Record<string, string | number> = {},
+  maxRetries = 3,
+): Promise<T> {
+  let delay = 350;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await vkCall<T>(token, method, params);
+    } catch (err) {
+      if (err instanceof TooManyRequestsError && attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, delay));
+        delay *= 2;
+        continue;
+      }
+      throw err;
+    }
+  }
+  return await vkCall<T>(token, method, params);
 }
 
 export async function detectPeerId(token: string): Promise<number> {
@@ -174,7 +210,7 @@ export async function uploadFileToDocs(
   onProgress?: (fraction: number) => void,
 ): Promise<any> {
   const cleanGroup = groupId.trim().replace("-", "");
-  const upSrv = await vkCall<{ upload_url: string }>(
+  const upSrv = await vkCallWithRetry<{ upload_url: string }>(
     token,
     "docs.getWallUploadServer",
     { group_id: cleanGroup },
@@ -213,7 +249,7 @@ export async function uploadFileToDocs(
     throw new Error(`upload error: ${JSON.stringify(parsed).slice(0, 180)}`);
   }
 
-  const saved = await vkCall<{ doc: any }>(token, "docs.save", {
+  const saved = await vkCallWithRetry<{ doc: any }>(token, "docs.save", {
     file: parsed.file,
     title,
   });
@@ -274,7 +310,7 @@ export async function syncCloudFromVk(
   let offset = 0;
 
   while (true) {
-    const res = await vkCall<{ count: number; items: any[] }>(
+    const res = await vkCallWithRetry<{ count: number; items: any[] }>(
       token,
       "messages.getHistory",
       { peer_id: peerId, count: 200, offset },
@@ -314,6 +350,7 @@ export async function syncCloudFromVk(
     offset += items.length;
     onProgress?.(Math.min(offset, res.count), res.count);
     if (offset >= res.count) break;
+    await new Promise((r) => setTimeout(r, 250));
   }
 
   return Array.from(map.values());
@@ -335,7 +372,7 @@ export async function syncCloudIncrementalFromVk(
   let stop = false;
 
   while (!stop) {
-    const res = await vkCall<{ count: number; items: any[] }>(
+    const res = await vkCallWithRetry<{ count: number; items: any[] }>(
       token,
       "messages.getHistory",
       { peer_id: peerId, count: 200, offset },
@@ -365,6 +402,7 @@ export async function syncCloudIncrementalFromVk(
     offset += items.length;
     onProgress?.(Math.min(offset, res.count), res.count);
     if (offset >= res.count) break;
+    await new Promise((r) => setTimeout(r, 250));
   }
 
   return Array.from(map.values());

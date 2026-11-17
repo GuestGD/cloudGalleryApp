@@ -40,3 +40,5 @@ Docs: https://docs.expo.dev/eas/index.md
 - Expo Go only includes its bundled native modules. After adding a library with native code, the app needs a development build: `npx expo run:ios|android` locally, or `eas build --profile development`.
 - Prefer recommended Expo modules over third-party libraries, and check your available skills before adding dependencies. Docs: https://docs.expo.dev/versions/latest/index.md
 - Never use nul as a filename or in output redirection commands. For these purposes, use NUL (in uppercase) or temporary files with other names.
+- On task complete write a list of modified, deleted, added files.
+- On task complete write a clear name to be used for manual commit after a dev accepts your work.

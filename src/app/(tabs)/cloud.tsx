@@ -312,10 +312,13 @@ export default function CloudScreen() {
 
   const availableTags = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const d of docs) {
+    for (let i = 0; i < docs.length; i++) {
+      const raw = docs[i].tags_json;
+      if (!raw || raw === "[]") continue;
       try {
-        const tags: string[] = JSON.parse(d.tags_json);
-        for (const t of tags) {
+        const tags: string[] = JSON.parse(raw);
+        for (let j = 0; j < tags.length; j++) {
+          const t = tags[j];
           counts.set(t, (counts.get(t) ?? 0) + 1);
         }
       } catch {}
@@ -337,7 +340,7 @@ export default function CloudScreen() {
         return false;
       }
       if (activeTag !== "all") {
-        if (!d.tags_json.includes(`"${activeTag}"`)) return false;
+        if (!d.tags_json.includes('"' + activeTag + '"')) return false;
       }
       return true;
     });
@@ -449,7 +452,13 @@ export default function CloudScreen() {
     let failed = 0;
     let done = 0;
     const fracs = new Map<number, number>();
-    const recomputePct = () => {
+    let lastProgressUpdate = 0;
+    const recomputePct = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastProgressUpdate < 200) {
+        return;
+      }
+      lastProgressUpdate = now;
       const active = Array.from(fracs.values()).reduce((sum, f) => sum + f, 0);
       setBatchPct(Math.round(((done + active) / total) * 100));
     };
@@ -462,7 +471,7 @@ export default function CloudScreen() {
           if (cancelBatchRef.current) return;
 
           setBatchStatus(`Скачано ${done} / ${total} · ${item.title}`);
-          recomputePct();
+          recomputePct(true);
 
           let myCancel: (() => Promise<void>) | null = null;
           let res: "downloaded" | "already";
@@ -473,8 +482,7 @@ export default function CloudScreen() {
               item.ext,
               (frac) => {
                 fracs.set(idx, frac);
-                setBatchStatus(`Скачано ${done} / ${total} · ${item.title}`);
-                recomputePct();
+                recomputePct(false);
               },
               (fn) => {
                 if (fn) {
@@ -489,7 +497,7 @@ export default function CloudScreen() {
           } catch {
             failed++;
             done++;
-            recomputePct();
+            recomputePct(true);
             return;
           } finally {
             if (myCancel) {
@@ -497,14 +505,14 @@ export default function CloudScreen() {
               myCancel = null;
             }
             fracs.delete(idx);
-            recomputePct();
+            recomputePct(true);
           }
 
           if (cancelBatchRef.current) return;
           if (res === "already") already++;
           else ok++;
           done++;
-          recomputePct();
+          recomputePct(true);
         },
         () => cancelBatchRef.current,
       );

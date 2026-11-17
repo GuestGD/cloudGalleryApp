@@ -121,24 +121,30 @@ export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
   const db = await getDb();
   await db.withTransactionAsync(async () => {
     await db.runAsync("DELETE FROM cloud_docs");
-    for (const d of docs) {
-      await db.runAsync(
-        `INSERT OR REPLACE INTO cloud_docs
-         (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        d.msg_id,
-        d.doc_key,
-        d.owner_id,
-        d.doc_id,
-        d.title,
-        d.size,
-        d.ext,
-        d.date,
-        d.url,
-        d.preview_url,
-        d.text,
-        d.tags_json,
-      );
+    const statement = await db.prepareAsync(`
+      INSERT OR REPLACE INTO cloud_docs
+      (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    try {
+      for (const d of docs) {
+        await statement.executeAsync(
+          d.msg_id,
+          d.doc_key,
+          d.owner_id,
+          d.doc_id,
+          d.title,
+          d.size,
+          d.ext,
+          d.date,
+          d.url,
+          d.preview_url,
+          d.text,
+          d.tags_json,
+        );
+      }
+    } finally {
+      await statement.finalizeAsync();
     }
   });
 }
@@ -167,27 +173,33 @@ export async function upsertCloudDoc(d: CloudDoc): Promise<void> {
 export async function upsertCloudDocs(docs: CloudDoc[]): Promise<void> {
   if (!docs.length) return;
   const db = await getDb();
-  await db.withTransactionAsync(async () => {
-    for (const d of docs) {
-      await db.runAsync(
-        `INSERT OR REPLACE INTO cloud_docs
-         (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        d.msg_id,
-        d.doc_key,
-        d.owner_id,
-        d.doc_id,
-        d.title,
-        d.size,
-        d.ext,
-        d.date,
-        d.url,
-        d.preview_url,
-        d.text,
-        d.tags_json,
-      );
-    }
-  });
+  const statement = await db.prepareAsync(`
+    INSERT OR REPLACE INTO cloud_docs
+    (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  try {
+    await db.withTransactionAsync(async () => {
+      for (const d of docs) {
+        await statement.executeAsync(
+          d.msg_id,
+          d.doc_key,
+          d.owner_id,
+          d.doc_id,
+          d.title,
+          d.size,
+          d.ext,
+          d.date,
+          d.url,
+          d.preview_url,
+          d.text,
+          d.tags_json,
+        );
+      }
+    });
+  } finally {
+    await statement.finalizeAsync();
+  }
 }
 
 export async function getMaxCloudMsgId(): Promise<number> {

@@ -7,7 +7,6 @@ import * as IntentLauncher from "expo-intent-launcher";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useMemo, useRef, useState } from "react";
-import { createMutex, runPool } from "../../lib/concurrency";
 import {
   ActivityIndicator,
   Alert,
@@ -22,6 +21,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import { createMutex, runPool } from "../../lib/concurrency";
 import {
   getCloudMatchSet,
   getPendingChat,
@@ -167,9 +167,9 @@ export default function DeviceTabScreen() {
   const [uploadStatus, setUploadStatus] = useState("");
   const [uploadPct, setUploadPct] = useState(0);
 
-  const scanCacheRef = useRef<Map<string, { dirs: DirEntry[]; media: MediaEntry[] }>>(
-    new Map(),
-  );
+  const scanCacheRef = useRef<
+    Map<string, { dirs: DirEntry[]; media: MediaEntry[] }>
+  >(new Map());
   const stopUploadRef = useRef(false);
   const uploadDoneRef = useRef(0);
 
@@ -238,7 +238,8 @@ export default function DeviceTabScreen() {
             if (scanIdRef.current !== myScanId) return;
             if (!info.exists) return;
             const raw = Number(info.modificationTime ?? 0);
-            const mtimeSec = raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+            const mtimeSec =
+              raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
             nextMedia.push({
               name: c.name,
               path: c.path,
@@ -255,7 +256,10 @@ export default function DeviceTabScreen() {
 
       if (scanIdRef.current !== myScanId) return;
       setMedia(nextMedia);
-      scanCacheRef.current.set(targetPath, { dirs: nextDirs, media: nextMedia });
+      scanCacheRef.current.set(targetPath, {
+        dirs: nextDirs,
+        media: nextMedia,
+      });
       if (!background) setLoadingFolder(false);
     },
     [],
@@ -460,6 +464,7 @@ export default function DeviceTabScreen() {
     let skipped = 0;
     let failed = 0;
     let done = 0;
+    let lastUploadProgressUpdate = 0;
     let flood = false;
 
     try {
@@ -499,7 +504,13 @@ export default function DeviceTabScreen() {
                   s.groupId,
                   item.uri,
                   item.name,
-                  (frac) => setUploadPct(Math.round(frac * 100)),
+                  (frac) => {
+                    const now = Date.now();
+                    if (frac === 1 || now - lastUploadProgressUpdate >= 200) {
+                      lastUploadProgressUpdate = now;
+                      setUploadPct(Math.round(frac * 100));
+                    }
+                  },
                 );
                 attach = docToAttachment(savedDoc);
                 await savePendingChat({
@@ -584,7 +595,7 @@ export default function DeviceTabScreen() {
 
       if (flood) {
         Alert.alert(
-          "Лимит ВК (100 сообщений в сутки)",
+          "Лимит ВК (100 сообщений за раз)",
           "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы остаются в очереди и отправятся при следующем запуске.",
         );
       } else {
@@ -730,6 +741,7 @@ export default function DeviceTabScreen() {
                   <Image
                     source={{ uri: item.uri }}
                     recyclingKey={item.uri}
+                    cachePolicy="memory-disk"
                     style={styles.thumb}
                     contentFit="cover"
                   />
@@ -861,7 +873,12 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   progressTxt: { color: "#9ecbff", fontSize: 13, flex: 1 },
-  stopBtn: { backgroundColor: "#b83535", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 },
+  stopBtn: {
+    backgroundColor: "#b83535",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
   stopTxt: { color: "#fff", fontSize: 12, fontWeight: "600" },
   dirsWrap: { paddingHorizontal: 8, paddingBottom: 6 },
   dirRow: {
