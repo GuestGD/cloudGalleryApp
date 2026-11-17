@@ -18,8 +18,10 @@ import {
 import {
   CloudDoc,
   getCloudDocs,
+  getMaxCloudMsgId,
   loadSettings,
   replaceCloudDocs,
+  upsertCloudDocs,
 } from "../../lib/db";
 import {
   deleteFromVkCloud,
@@ -28,8 +30,13 @@ import {
   getSafeDownloadName,
   getVkCloudDownloadedSet,
 } from "../../lib/downloads";
+import { createMutex, runPool } from "../../lib/concurrency";
 import { setViewerSession } from "../../lib/viewerStore";
-import { formatBytes, syncCloudFromVk } from "../../lib/vk";
+import {
+  formatBytes,
+  syncCloudFromVk,
+  syncCloudIncrementalFromVk,
+} from "../../lib/vk";
 
 type SortMode = "newest" | "size" | "name";
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
@@ -161,7 +168,8 @@ export default function CloudScreen() {
 
   const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelBatchRef = useRef(false);
-  const activeCancelFnRef = useRef<(() => Promise<void>) | null>(null);
+  // Набор активных функций отмены — кнопка «Стоп» отменяет все загрузки разом.
+  const activeCancelFnsRef = useRef<Set<() => Promise<void>>>(new Set());
 
   const clearBannerTimer = useCallback(() => {
     if (bannerTimerRef.current) {
@@ -227,12 +235,72 @@ export default function CloudScreen() {
     setSyncing(true);
     setProgressText("Загрузка...");
     try {
+      const maxMsgId = await getMaxCloudMsgId();
+      if (maxMsgId > 0) {
+        // Быстрая инкрементальная синхронизация — только новые сообщения.
+        const fresh = await syncCloudIncrementalFromVk(
+          s.vkToken,
+          Number(s.peerId),
+          maxMsgId,
+          (loaded, total) => setProgressText(`${loaded} / ${total}`),
+        );
+        await upsertCloudDocs(fresh);
+        if (fresh.length) {
+          showBanner(`Новых файлов: ${fresh.length}`);
+        } else {
+          showBanner("Облако актуально");
+        }
+      } else {
+        // База пустая — полная синхронизация с заменой всего индекса.
+        const fresh = await syncCloudFromVk(
+          s.vkToken,
+          Number(s.peerId),
+          (loaded, total) => setProgressText(`${loaded} / ${total}`),
+        );
+        await replaceCloudDocs(fresh);
+        showBanner(`Синхронизировано: ${fresh.length} файлов`);
+      }
+      await loadLocal();
+    } catch (e: any) {
+      Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
+    } finally {
+      setSyncing(false);
+      setProgressText("");
+    }
+  };
+
+  const handleSyncLongPress = async () => {
+    const s = await loadSettings();
+    if (!s.vkToken || !s.peerId) {
+      Alert.alert(
+        "Нет настроек",
+        "Сначала заполни токен и нажми «Сохранить и проверить VK» на вкладке Настройки.",
+      );
+      return;
+    }
+
+    const confirmed = await new Promise<boolean>((res) => {
+      Alert.alert(
+        "Полная пересинхронизация",
+        "Обновить все ссылки и убрать из базы сообщения, которых больше нет в чате?",
+        [
+          { text: "Отмена", style: "cancel", onPress: () => res(false) },
+          { text: "Полная синхро", style: "destructive", onPress: () => res(true) },
+        ],
+      );
+    });
+    if (!confirmed) return;
+
+    setSyncing(true);
+    setProgressText("Загрузка...");
+    try {
       const fresh = await syncCloudFromVk(
         s.vkToken,
         Number(s.peerId),
         (loaded, total) => setProgressText(`${loaded} / ${total}`),
       );
       await replaceCloudDocs(fresh);
+      showBanner(`Полная синхронизация: ${fresh.length} файлов`);
       await loadLocal();
     } catch (e: any) {
       Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
@@ -354,9 +422,10 @@ export default function CloudScreen() {
 
   const handleStopBatch = async () => {
     cancelBatchRef.current = true;
-    try {
-      await activeCancelFnRef.current?.();
-    } catch {}
+    // Отменяем все текущие активные загрузки разом.
+    const fns = Array.from(activeCancelFnsRef.current);
+    activeCancelFnsRef.current.clear();
+    await Promise.allSettled(fns.map((fn) => fn()));
   };
 
   const handleBatchDownload = async () => {
@@ -369,39 +438,79 @@ export default function CloudScreen() {
     }
 
     cancelBatchRef.current = false;
+    activeCancelFnsRef.current.clear();
     setBusyBatch(true);
     clearBannerTimer();
     setBatchBanner("");
+
+    const total = toDownload.length;
     let ok = 0;
     let already = 0;
     let failed = 0;
+    let done = 0;
+    const fracs = new Map<number, number>();
+    const recomputePct = () => {
+      const active = Array.from(fracs.values()).reduce((sum, f) => sum + f, 0);
+      setBatchPct(Math.round(((done + active) / total) * 100));
+    };
 
     try {
-      for (let i = 0; i < toDownload.length; i++) {
-        if (cancelBatchRef.current) break;
-        const item = toDownload[i];
-        setBatchPct(0);
-        setBatchStatus(`[${i + 1}/${toDownload.length}] ${item.title}`);
+      await runPool(
+        toDownload,
+        3,
+        async (item, idx) => {
+          if (cancelBatchRef.current) return;
 
-        try {
-          const res = await downloadDocToVkCloud(
-            item.url,
-            item.title,
-            item.ext,
-            (frac) => setBatchPct(Math.round(frac * 100)),
-            (fn) => {
-              activeCancelFnRef.current = fn;
-            },
-          );
+          setBatchStatus(`Скачано ${done} / ${total} · ${item.title}`);
+          recomputePct();
+
+          let myCancel: (() => Promise<void>) | null = null;
+          let res: "downloaded" | "already";
+          try {
+            res = await downloadDocToVkCloud(
+              item.url,
+              item.title,
+              item.ext,
+              (frac) => {
+                fracs.set(idx, frac);
+                setBatchStatus(`Скачано ${done} / ${total} · ${item.title}`);
+                recomputePct();
+              },
+              (fn) => {
+                if (fn) {
+                  activeCancelFnsRef.current.add(fn);
+                  myCancel = fn;
+                } else if (myCancel) {
+                  activeCancelFnsRef.current.delete(myCancel);
+                  myCancel = null;
+                }
+              },
+            );
+          } catch {
+            failed++;
+            done++;
+            recomputePct();
+            return;
+          } finally {
+            if (myCancel) {
+              activeCancelFnsRef.current.delete(myCancel);
+              myCancel = null;
+            }
+            fracs.delete(idx);
+            recomputePct();
+          }
+
+          if (cancelBatchRef.current) return;
           if (res === "already") already++;
           else ok++;
-        } catch {
-          if (cancelBatchRef.current) break;
-          failed++;
-        }
-      }
+          done++;
+          recomputePct();
+        },
+        () => cancelBatchRef.current,
+      );
+    } catch {
+      // Непредвиденная ошибка пула — поштучные ошибки уже учтены в `failed`.
     } finally {
-      activeCancelFnRef.current = null;
       setBusyBatch(false);
       setBatchStatus("");
       setBatchPct(0);
@@ -488,6 +597,7 @@ export default function CloudScreen() {
         <Pressable
           style={[styles.syncBtn, syncing && { opacity: 0.6 }]}
           onPress={handleSync}
+          onLongPress={handleSyncLongPress}
           disabled={syncing}
         >
           {syncing ? (

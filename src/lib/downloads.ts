@@ -1,8 +1,13 @@
 import { Directory, File, Paths } from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
 import * as MediaLibrary from "expo-media-library/legacy";
+import { createMutex } from "./concurrency";
 
 export const VK_CLOUD_DIR = "file:///storage/emulated/0/Pictures/vkCloud";
+
+// Сериализует поиск/создание альбома "vkCloud" и createAssetAsync/addAssetsToAlbumAsync,
+// чтобы параллельные потоки скачивания не создали дубликаты альбома.
+const albumMutex = createMutex();
 
 export function getSafeDownloadName(title: string, ext?: string): string {
   let base = (title || "file").replace(/[\\/:*?"<>|]/g, "_").trim();
@@ -80,7 +85,9 @@ export async function downloadDocToVkCloud(
   }
 
   const safeName = getSafeDownloadName(title, ext);
-  const tmp = new File(Paths.cache, safeName);
+  // Уникальное имя временного файла — параллельные потоки не перезапишут друг друга.
+  const tmpName = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}_${safeName}`;
+  const tmp = new File(Paths.cache, tmpName);
   try {
     if (tmp.exists) tmp.delete();
   } catch {}
@@ -101,13 +108,15 @@ export async function downloadDocToVkCloud(
       throw new Error(`HTTP ${res?.status ?? "unknown"}`);
     }
 
-    const asset = await MediaLibrary.createAssetAsync(res.uri);
-    const album = await MediaLibrary.getAlbumAsync("vkCloud");
-    if (album) {
-      await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-    } else {
-      await MediaLibrary.createAlbumAsync("vkCloud", asset, false);
-    }
+    await albumMutex.runExclusive(async () => {
+      const asset = await MediaLibrary.createAssetAsync(res.uri);
+      const album = await MediaLibrary.getAlbumAsync("vkCloud");
+      if (album) {
+        await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
+      } else {
+        await MediaLibrary.createAlbumAsync("vkCloud", asset, false);
+      }
+    });
   } finally {
     registerCancel?.(null);
     try {

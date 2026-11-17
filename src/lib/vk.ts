@@ -319,6 +319,57 @@ export async function syncCloudFromVk(
   return Array.from(map.values());
 }
 
+/**
+ * Инкрементальная синхронизация: забирает только сообщения новее sinceMsgId.
+ * Как только на странице встречается сообщение с msg.id <= sinceMsgId — пагинация
+ * прекращается, дальше в историю не идём.
+ */
+export async function syncCloudIncrementalFromVk(
+  token: string,
+  peerId: number,
+  sinceMsgId: number,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<CloudDoc[]> {
+  const map = new Map<string, CloudDoc>();
+  let offset = 0;
+  let stop = false;
+
+  while (!stop) {
+    const res = await vkCall<{ count: number; items: any[] }>(
+      token,
+      "messages.getHistory",
+      { peer_id: peerId, count: 200, offset },
+    );
+
+    const items = res.items ?? [];
+    if (!items.length) break;
+
+    for (const msg of items) {
+      if (msg.id <= sinceMsgId) {
+        stop = true;
+        break;
+      }
+
+      const text: string = msg.text ?? "";
+
+      for (const att of msg.attachments ?? []) {
+        if (att.type !== "doc" || !att.doc) continue;
+        const d = att.doc;
+        const docKey = `doc${d.owner_id}_${d.id}`;
+        if (!map.has(docKey)) {
+          map.set(docKey, docToCloudDoc(d, msg.id, text));
+        }
+      }
+    }
+
+    offset += items.length;
+    onProgress?.(Math.min(offset, res.count), res.count);
+    if (offset >= res.count) break;
+  }
+
+  return Array.from(map.values());
+}
+
 export async function deleteChatMessage(
   token: string,
   msgId: number,

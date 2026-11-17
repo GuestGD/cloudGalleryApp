@@ -164,6 +164,40 @@ export async function upsertCloudDoc(d: CloudDoc): Promise<void> {
   );
 }
 
+export async function upsertCloudDocs(docs: CloudDoc[]): Promise<void> {
+  if (!docs.length) return;
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    for (const d of docs) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO cloud_docs
+         (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        d.msg_id,
+        d.doc_key,
+        d.owner_id,
+        d.doc_id,
+        d.title,
+        d.size,
+        d.ext,
+        d.date,
+        d.url,
+        d.preview_url,
+        d.text,
+        d.tags_json,
+      );
+    }
+  });
+}
+
+export async function getMaxCloudMsgId(): Promise<number> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ max_id: number }>(
+    "SELECT COALESCE(MAX(msg_id), 0) AS max_id FROM cloud_docs",
+  );
+  return Number(row?.max_id ?? 0);
+}
+
 export async function getCloudDocs(): Promise<CloudDoc[]> {
   const db = await getDb();
   return db.getAllAsync<CloudDoc>(

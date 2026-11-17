@@ -1,11 +1,13 @@
 import { Ionicons } from "@expo/vector-icons";
 import { FlashList } from "@shopify/flash-list";
 import { Directory, File } from "expo-file-system";
+import * as LegacyFS from "expo-file-system/legacy";
 import { Image } from "expo-image";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useFocusEffect, useRouter } from "expo-router";
 import { useCallback, useMemo, useRef, useState } from "react";
+import { createMutex, runPool } from "../../lib/concurrency";
 import {
   ActivityIndicator,
   Alert,
@@ -83,6 +85,13 @@ function toFileUri(path: string): string {
   return path.startsWith("file://") ? path : `file://${path}`;
 }
 
+// Сериализует fallback-создание/дополнение альбомов через MediaLibrary,
+// чтобы параллельные перемещения файлов не создавали дубликаты альбомов.
+const albumMutex = createMutex();
+
+// Сериализует отправку документов в чат ВК: без гонок и с паузой между сообщениями.
+const chatMutex = createMutex();
+
 function getExt(name: string): string {
   const idx = name.lastIndexOf(".");
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
@@ -121,14 +130,16 @@ async function moveFileToDir(
     srcFile.move(destDir);
     return;
   } catch {
-    const albumName = cleanDir.split("/").pop() || "vkUploaded";
-    const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
-    const album = await MediaLibrary.getAlbumAsync(albumName);
-    if (album) {
-      await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-    } else {
-      await MediaLibrary.createAlbumAsync(albumName, asset, false);
-    }
+    await albumMutex.runExclusive(async () => {
+      const albumName = cleanDir.split("/").pop() || "vkUploaded";
+      const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
+      const album = await MediaLibrary.getAlbumAsync(albumName);
+      if (album) {
+        await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
+      } else {
+        await MediaLibrary.createAlbumAsync(albumName, asset, false);
+      }
+    });
     try {
       if (srcFile.exists) srcFile.delete();
     } catch {}
@@ -156,8 +167,104 @@ export default function DeviceTabScreen() {
   const [uploadStatus, setUploadStatus] = useState("");
   const [uploadPct, setUploadPct] = useState(0);
 
+  const scanCacheRef = useRef<Map<string, { dirs: DirEntry[]; media: MediaEntry[] }>>(
+    new Map(),
+  );
+  const cloudMatchesLoadedRef = useRef(false);
+  const stopUploadRef = useRef(false);
+  const uploadDoneRef = useRef(0);
+
+  const loadCloudMatches = useCallback(async () => {
+    const matches = await getCloudMatchSet();
+    setCloudMatches(matches);
+    cloudMatchesLoadedRef.current = true;
+  }, []);
+
+  const scanFolder = useCallback(
+    async (targetPath: string, myScanId: number, background = false) => {
+      const dir = new Directory(toFileUri(targetPath));
+      if (!dir.exists) {
+        if (scanIdRef.current !== myScanId) return;
+        setDirs([]);
+        setMedia([]);
+        if (!background) setError(`Папка не найдена: ${targetPath}`);
+        if (!background) setLoadingFolder(false);
+        return;
+      }
+
+      const items = dir.list();
+      const basePath = targetPath.replace(/\/+$/, "");
+      const nextDirs: DirEntry[] = [];
+      const candidates: Array<{
+        name: string;
+        path: string;
+        uri: string;
+        ext: string;
+      }> = [];
+
+      for (const item of items) {
+        if (scanIdRef.current !== myScanId) return;
+        if (item instanceof Directory) {
+          nextDirs.push({
+            name: item.name,
+            path: `${basePath}/${item.name}`,
+            uri: item.uri,
+          });
+        } else if (item instanceof File) {
+          const ext = getExt(item.name);
+          if (!SUPPORTED_EXTS.has(ext)) continue;
+          candidates.push({
+            name: item.name,
+            path: `${basePath}/${item.name}`,
+            uri: item.uri,
+            ext,
+          });
+        }
+      }
+
+      if (scanIdRef.current !== myScanId) return;
+      nextDirs.sort((a, b) => a.name.localeCompare(b.name));
+      setDirs(nextDirs);
+      setHasAccess(true);
+
+      // Размер и дату изменения берём асинхронно через getInfoAsync батчами,
+      // чтобы не блокировать поток синхронными stat() на сотнях файлов.
+      const nextMedia: MediaEntry[] = [];
+      await runPool(
+        candidates,
+        16,
+        async (c) => {
+          if (scanIdRef.current !== myScanId) return;
+          try {
+            const info = await LegacyFS.getInfoAsync(c.uri);
+            if (scanIdRef.current !== myScanId) return;
+            if (!info.exists) return;
+            const raw = Number(info.modificationTime ?? 0);
+            const mtimeSec = raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+            nextMedia.push({
+              name: c.name,
+              path: c.path,
+              uri: c.uri,
+              ext: c.ext,
+              size: info.size,
+              mtimeSec,
+              isVideo: VIDEO_EXTS.has(c.ext),
+            });
+          } catch {}
+        },
+        () => scanIdRef.current !== myScanId,
+      );
+
+      if (scanIdRef.current !== myScanId) return;
+      setMedia(nextMedia);
+      scanCacheRef.current.set(targetPath, { dirs: nextDirs, media: nextMedia });
+      if (!background) setLoadingFolder(false);
+    },
+    [],
+  );
+
   const readFolder = useCallback(
-    async (targetPath: string, refreshCloud = false) => {
+    async (targetPath: string, forceRescan = false) => {
       const myScanId = ++scanIdRef.current;
       setLoadingFolder(true);
       setError("");
@@ -179,83 +286,40 @@ export default function DeviceTabScreen() {
           }
         }
 
-        if (refreshCloud || cloudMatches.size === 0) {
-          const matches = await getCloudMatchSet();
-          if (scanIdRef.current !== myScanId) return;
-          setCloudMatches(matches);
-        }
-
-        const dir = new Directory(toFileUri(targetPath));
-        if (!dir.exists) {
-          setDirs([]);
-          setMedia([]);
-          setError(`Папка не найдена: ${targetPath}`);
+        const cached = !forceRescan
+          ? scanCacheRef.current.get(targetPath)
+          : undefined;
+        if (cached) {
+          // Stale-while-revalidate: мгновенно показываем кэш,
+          // пересканирование тихо идёт в фоне.
+          setDirs(cached.dirs);
+          setMedia(cached.media);
+          setHasAccess(true);
+          setTimeout(() => {
+            scanFolder(targetPath, myScanId, true);
+          }, 0);
           setLoadingFolder(false);
           return;
         }
 
-        const items = dir.list();
-        const nextDirs: DirEntry[] = [];
-        const nextMedia: MediaEntry[] = [];
-        const basePath = targetPath.replace(/\/+$/, "");
-
-        for (let i = 0; i < items.length; i++) {
-          if (i > 0 && i % 40 === 0) {
-            await new Promise((r) => setTimeout(r, 0));
-            if (scanIdRef.current !== myScanId) return;
-          }
-
-          const item = items[i];
-          try {
-            if (item instanceof Directory) {
-              nextDirs.push({
-                name: item.name,
-                path: `${basePath}/${item.name}`,
-                uri: item.uri,
-              });
-            } else if (item instanceof File) {
-              const ext = getExt(item.name);
-              if (!SUPPORTED_EXTS.has(ext)) continue;
-              const rawTime = Number(item.modificationTime ?? 0);
-              const mtimeSec =
-                rawTime > 1e12
-                  ? Math.floor(rawTime / 1000)
-                  : Math.floor(rawTime);
-              nextMedia.push({
-                name: item.name,
-                path: `${basePath}/${item.name}`,
-                uri: item.uri,
-                ext,
-                size: Number(item.size ?? 0),
-                mtimeSec,
-                isVideo: VIDEO_EXTS.has(ext),
-              });
-            }
-          } catch {}
-        }
-
-        if (scanIdRef.current !== myScanId) return;
-        nextDirs.sort((a, b) => a.name.localeCompare(b.name));
-        setDirs(nextDirs);
-        setMedia(nextMedia);
-        setHasAccess(true);
+        await scanFolder(targetPath, myScanId, false);
       } catch (e: any) {
         if (scanIdRef.current !== myScanId) return;
         setHasAccess(false);
         setError(e?.message ?? String(e));
-      } finally {
-        if (scanIdRef.current === myScanId) {
-          setLoadingFolder(false);
-        }
+        setLoadingFolder(false);
       }
     },
-    [cloudMatches.size],
+    [],
   );
 
   useFocusEffect(
     useCallback(() => {
-      readFolder(currentPath, true);
-    }, [currentPath, readFolder]),
+      if (!cloudMatchesLoadedRef.current) {
+        loadCloudMatches();
+      }
+      readFolder(currentPath, false);
+    }, [currentPath, loadCloudMatches, readFolder]),
   );
 
   const navigateTo = useCallback((path: string) => {
@@ -373,6 +437,10 @@ export default function DeviceTabScreen() {
     router.push("/viewer");
   };
 
+  const handleStopUpload = () => {
+    stopUploadRef.current = true;
+  };
+
   const handleUploadSelected = async () => {
     const chosen = sortedMedia.filter((m) => selected.has(m.uri));
     if (!chosen.length) return;
@@ -387,97 +455,148 @@ export default function DeviceTabScreen() {
     }
 
     const peerId = Number(s.peerId);
-    const matches = await getCloudMatchSet();
     const alreadyInUploadedDir =
       currentPath.replace(/\/+$/, "") === s.uploadedDir.replace(/\/+$/, "");
 
-    setUploading(true);
+    stopUploadRef.current = false;
+    uploadDoneRef.current = 0;
     let ok = 0;
     let skipped = 0;
     let failed = 0;
+    let done = 0;
+    let flood = false;
 
     try {
-      for (let i = 0; i < chosen.length; i++) {
-        const item = chosen[i];
-        setUploadPct(0);
-        setUploadStatus(`[${i + 1}/${chosen.length}] ${item.name}`);
+      setUploading(true);
 
-        try {
-          if (matches.has(`${item.name}|${item.size}`)) {
-            skipped++;
-            if (s.moveAfterUpload && !alreadyInUploadedDir) {
-              await moveFileToDir(item.uri, s.uploadedDir);
+      // Единый конвейер: загрузка в Docs (2 потока) → отправка в чат (сериально через chatMutex).
+      await runPool(
+        chosen,
+        2,
+        async (item) => {
+          try {
+            if (stopUploadRef.current) return;
+
+            const pkey = `${item.name}|${item.size}`;
+
+            // Проверка дубля по (name, size).
+            if (cloudMatches.has(pkey)) {
+              skipped++;
+              if (s.moveAfterUpload && !alreadyInUploadedDir) {
+                await moveFileToDir(item.uri, s.uploadedDir);
+              }
+              return;
             }
-            continue;
-          }
 
-          const pkey = `${item.name}|${item.size}`;
-          const pending = await getPendingChat(pkey);
-          let attach = pending?.attach ?? "";
-          let savedDoc: any = null;
-
-          if (!attach) {
-            savedDoc = await uploadFileToDocs(
-              s.vkToken,
-              s.groupId,
-              item.uri,
-              item.name,
-              (frac) => setUploadPct(Math.round(frac * 100)),
+            setUploadStatus(
+              `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${item.name}`,
             );
-            attach = docToAttachment(savedDoc);
-            await savePendingChat({
-              pkey,
-              attach,
-              title: item.name,
-              size: item.size,
-              folder: currentPath,
+
+            const pending = await getPendingChat(pkey);
+            let attach = pending?.attach ?? "";
+            let savedDoc: any = null;
+
+            if (!attach) {
+              try {
+                savedDoc = await uploadFileToDocs(
+                  s.vkToken,
+                  s.groupId,
+                  item.uri,
+                  item.name,
+                  (frac) => setUploadPct(Math.round(frac * 100)),
+                );
+                attach = docToAttachment(savedDoc);
+                await savePendingChat({
+                  pkey,
+                  attach,
+                  title: item.name,
+                  size: item.size,
+                  folder: currentPath,
+                });
+              } catch (err: any) {
+                if (err instanceof FloodControlError) {
+                  stopUploadRef.current = true;
+                  flood = true;
+                  failed++;
+                  return;
+                }
+                failed++;
+                return;
+              }
+            }
+
+            await chatMutex.runExclusive(async () => {
+              if (stopUploadRef.current) return;
+
+              const text = buildDocMessage(
+                item.name,
+                item.size,
+                item.ext,
+                item.mtimeSec,
+                currentPath,
+                docEternalUrl(savedDoc ?? attach),
+              );
+
+              const msgId = await sendDocMessage(
+                s.vkToken,
+                peerId,
+                attach,
+                text,
+              );
+              await removePendingChat(pkey);
+
+              // Пауза между отправками, чтобы не ловить VK flood (6 Too many requests).
+              await new Promise((res) => setTimeout(res, 350));
+
+              if (savedDoc) {
+                await upsertCloudDoc(docToCloudDoc(savedDoc, msgId, text));
+              }
+
+              if (s.moveAfterUpload && !alreadyInUploadedDir) {
+                await moveFileToDir(item.uri, s.uploadedDir);
+              }
+
+              ok++;
+              done++;
+              uploadDoneRef.current++;
+              setUploadStatus(
+                `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${item.name}`,
+              );
             });
+          } catch (err) {
+            if (err instanceof FloodControlError) {
+              flood = true;
+              stopUploadRef.current = true;
+            }
+            failed++;
           }
-
-          const text = buildDocMessage(
-            item.name,
-            item.size,
-            item.ext,
-            item.mtimeSec,
-            currentPath,
-            docEternalUrl(savedDoc ?? attach),
-          );
-
-          const msgId = await sendDocMessage(s.vkToken, peerId, attach, text);
-          await removePendingChat(pkey);
-          matches.add(`${item.name}|${item.size}`);
-
-          if (savedDoc) {
-            await upsertCloudDoc(docToCloudDoc(savedDoc, msgId, text));
-          }
-
-          if (s.moveAfterUpload && !alreadyInUploadedDir) {
-            await moveFileToDir(item.uri, s.uploadedDir);
-          }
-          ok++;
-        } catch (err: any) {
-          failed++;
-          if (err instanceof FloodControlError) {
-            Alert.alert(
-              "Лимит ВК (100 сообщений)",
-              "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы не перезаливаются.",
-            );
-            break;
-          }
-          Alert.alert(`Ошибка: ${item.name}`, err?.message ?? String(err));
-        }
-      }
+        },
+        () => stopUploadRef.current,
+      );
+    } catch {
+      // Непредвиденная ошибка конвейера — поштучные ошибки уже учтены.
     } finally {
       setUploading(false);
       setUploadStatus("");
       setUploadPct(0);
       setSelectMode(false);
       setSelected(new Set());
+      await loadCloudMatches();
+      scanCacheRef.current.delete(currentPath);
+      scanCacheRef.current.delete(s.uploadedDir);
       await readFolder(currentPath, true);
-      Alert.alert(
-        "Загрузка завершена",
-        `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}`,
-      );
+
+      if (flood) {
+        Alert.alert(
+          "Лимит ВК (100 сообщений в сутки)",
+          "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы остаются в очереди и отправятся при следующем запуске.",
+        );
+      } else {
+        Alert.alert(
+          "Загрузка завершена",
+          `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}`,
+        );
+      }
     }
   };
 
@@ -558,6 +677,9 @@ export default function DeviceTabScreen() {
           <Text style={styles.progressTxt} numberOfLines={1}>
             {uploadStatus} {uploadPct > 0 ? `· ${uploadPct}%` : ""}
           </Text>
+          <Pressable style={styles.stopBtn} onPress={handleStopUpload}>
+            <Text style={styles.stopTxt}>Стоп</Text>
+          </Pressable>
         </View>
       ) : null}
 
@@ -742,6 +864,8 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
   },
   progressTxt: { color: "#9ecbff", fontSize: 13, flex: 1 },
+  stopBtn: { backgroundColor: "#b83535", paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 },
+  stopTxt: { color: "#fff", fontSize: 12, fontWeight: "600" },
   dirsWrap: { paddingHorizontal: 8, paddingBottom: 6 },
   dirRow: {
     flexDirection: "row",

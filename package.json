@@ -36,6 +36,8 @@
   },
   "devDependencies": {
     "@types/react": "~19.3.0",
+    "eslint": "^9.0.0",
+    "eslint-config-expo": "~58.0.4",
     "ptd-cli": "github:GuestGD/ptd-cli",
     "typescript": "~6.0.3"
   },
