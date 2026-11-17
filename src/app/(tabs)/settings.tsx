@@ -127,6 +127,11 @@ export default function SettingsScreen() {
         placeholder="Вставь текст config.json целиком..."
         placeholderTextColor="#6b7688"
         multiline
+        autoCapitalize="none"
+        autoCorrect={false}
+        spellCheck={false}
+        importantForAutofill="no"
+        autoComplete="off"
       />
       <Pressable style={styles.btnSecondary} onPress={handleImportJson}>
         <Text style={styles.btnText}>Заполнить из JSON</Text>
@@ -141,6 +146,12 @@ export default function SettingsScreen() {
         placeholder="vk1.a...."
         placeholderTextColor="#6b7688"
         secureTextEntry
+        autoCapitalize="none"
+        autoCorrect={false}
+        spellCheck={false}
+        importantForAutofill="no"
+        autoComplete="off"
+        textContentType="none"
       />
 
       <Text style={styles.label}>ID группы (только цифры)</Text>

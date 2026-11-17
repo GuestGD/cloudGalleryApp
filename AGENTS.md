@@ -10,8 +10,6 @@ Expo ships breaking changes every SDK release. APIs you remember are likely rena
 
 ## Commands
 
-Use `bunx` instead of `npx` if the project uses bun (`bun.lock` present).
-
 ```bash
 npx expo install <package>  # ALWAYS use instead of npm/yarn/pnpm/bun add — resolves SDK-compatible versions
 npx expo start              # start the dev server
@@ -34,11 +32,21 @@ Run lint and typecheck before declaring any task done.
 Use EAS to build, sign, and submit the app in the cloud (`eas build`, `eas submit`) and to ship over-the-air updates (`eas update`) — no local Xcode or Android Studio required. Run EAS CLI as `bunx eas-cli <command>` in Bun projects, or `npx eas-cli@latest <command>` otherwise; substitute that for bare `eas` in docs examples.
 Docs: https://docs.expo.dev/eas/index.md
 
-## Rules
+## Package Manager
 
-- If `ios/` and `android/` directories do not exist, they are generated (Continuous Native Generation). Never create or edit them by hand — configure native behavior in `app.json` and config plugins.
-- Expo Go only includes its bundled native modules. After adding a library with native code, the app needs a development build: `npx expo run:ios|android` locally, or `eas build --profile development`.
-- Prefer recommended Expo modules over third-party libraries, and check your available skills before adding dependencies. Docs: https://docs.expo.dev/versions/latest/index.md
-- Never use nul as a filename or in output redirection commands. For these purposes, use NUL (in uppercase) or temporary files with other names.
-- On task complete write a list of modified, deleted, added files.
-- On task complete write a clear name to be used for manual commit after a dev accepts your work.
+- This project strictly uses **npm** (`package-lock.json` is present).
+- Never use `bun`, `bunx`, `yarn`, or `pnpm`.
+- Installing packages: ALWAYS use `npx expo install <package>` to resolve SDK-compatible versions.
+
+## Environment & Terminal Rules (CRITICAL FOR WINDOWS)
+
+- **Never use `start`, `start /B`, or background shell spawning**: In Windows/Git Bash, flags like `/B` are misparsed by `cmd.exe` as drive paths (`B:\`), triggering OS modal error dialogs that freeze the agent session permanently.
+- **Never create temporary `.bat`, `.cmd`, `.ps1`, or `.sh` wrapper scripts**: Run all commands directly as single-line commands in the terminal.
+- **Never redirect output to `nul` or `NUL`**: Commands like `> nul`, `2> nul`, or `> NUL` create an undeletable, locked NTFS device node file named `NUL` in the workspace root. Never suppress output via `nul`; let commands print normally or redirect to a named file (e.g., `temp_output.log`).
+- **Never run full Android compilation (`assembleDebug`, `assembleRelease`, or `expo run:android`)**: Full APK compilation freezes agent sessions for minutes and corrupts Gradle caches. To verify native modules, Gradle syntax, and autolinking, ONLY run:
+
+  ```bash
+  cd android && ./gradlew tasks --console=plain
+  ```
+
+- Cleanup: Never leave scratch files (run-assemble.bat, diff.txt, temporary logs) behind. Verify they are deleted before finishing the task.

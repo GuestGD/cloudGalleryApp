@@ -42,7 +42,8 @@
       "expo-video",
       "expo-sqlite",
       "expo-media-library",
-      "./plugins/withStorageAccess"
+      "./plugins/withStorageAccess",
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true,

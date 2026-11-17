@@ -101,14 +101,42 @@ export async function detectPeerId(token: string): Promise<number> {
   const res = await vkCall<{ items: any[] }>(
     token,
     "messages.getConversations",
-    { count: 20 },
+    { count: 10, extended: 1 },
   );
   const items = res.items ?? [];
   if (!items.length) {
-    throw new Error("Диалогов не найдено. Напиши группе в ЛС.");
+    throw new Error("Диалогов не найдено. Напиши любое сообщение в ЛС своей группы.");
   }
-  const userConv = items.find((i) => i.conversation?.peer?.type === "user");
-  return (userConv ?? items[0]).conversation.peer.id;
+
+  // Ищем только персональные диалоги (user)
+  const userConvs = items.filter((i) => i.conversation?.peer?.type === "user");
+
+  if (!userConvs.length) {
+    throw new Error(
+      "Не найдено личных диалогов с группой. Напиши своей группе в ЛС со своей страницы.",
+    );
+  }
+
+  // Если личный диалог ровно один — возвращаем его peer_id
+  if (userConvs.length === 1) {
+    return userConvs[0].conversation.peer.id;
+  }
+
+  // Если диалогов несколько — запрещаем случайный выбор в целях безопасности!
+  const profiles: any[] = (res as any).profiles ?? [];
+  const details = userConvs
+    .slice(0, 3)
+    .map((c) => {
+      const pid = c.conversation.peer.id;
+      const p = profiles.find((prof) => prof.id === pid);
+      const name = p ? `${p.first_name} ${p.last_name}` : `ID ${pid}`;
+      return `${name} (peer_id: ${pid})`;
+    })
+    .join("\n");
+
+  throw new Error(
+    `Внимание: найдено несколько собеседников!\nВо избежание отправки файлов посторонним укажи peer_id вручную:\n\n${details}`,
+  );
 }
 
 export function pickPreviewUrl(doc: any): string {

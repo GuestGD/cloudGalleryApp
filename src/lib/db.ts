@@ -1,3 +1,4 @@
+import * as SecureStore from "expo-secure-store";
 import * as SQLite from "expo-sqlite";
 
 export interface AppSettings {
@@ -30,6 +31,8 @@ export interface PendingChatRow {
   size: number;
   folder: string;
 }
+
+const SECURE_VK_TOKEN_KEY = "vk_token";
 
 const DEFAULT_SETTINGS: AppSettings = {
   vkToken: "",
@@ -88,8 +91,35 @@ export async function loadSettings(): Promise<AppSettings> {
     "SELECT key, value FROM settings",
   );
   const map = new Map(rows.map((r) => [r.key, r.value]));
+
+  let secureToken = "";
+  try {
+    secureToken = (await SecureStore.getItemAsync(SECURE_VK_TOKEN_KEY)) ?? "";
+  } catch (error) {
+    console.warn(
+      "SecureStore.getItemAsync failed; returning empty token fallback:",
+      error,
+    );
+  }
+  if (!secureToken) {
+    // Автоматическая миграция: переносим старый токен из SQLite в SecureStore.
+    const legacyToken = map.get("vkToken");
+    if (legacyToken) {
+      try {
+        await SecureStore.setItemAsync(SECURE_VK_TOKEN_KEY, legacyToken);
+        await db.runAsync("DELETE FROM settings WHERE key = 'vkToken'");
+        secureToken = legacyToken;
+      } catch (error) {
+        console.warn(
+          "SecureStore.setItemAsync failed during legacy token migration; keeping SQLite copy:",
+          error,
+        );
+      }
+    }
+  }
+
   return {
-    vkToken: map.get("vkToken") ?? DEFAULT_SETTINGS.vkToken,
+    vkToken: secureToken ?? DEFAULT_SETTINGS.vkToken,
     groupId: map.get("groupId") ?? DEFAULT_SETTINGS.groupId,
     peerId: map.get("peerId") ?? DEFAULT_SETTINGS.peerId,
     uploadedDir: map.get("uploadedDir") ?? DEFAULT_SETTINGS.uploadedDir,
@@ -100,7 +130,6 @@ export async function loadSettings(): Promise<AppSettings> {
 export async function saveSettings(s: AppSettings): Promise<void> {
   const db = await getDb();
   const pairs: [string, string][] = [
-    ["vkToken", s.vkToken.trim()],
     ["groupId", s.groupId.trim().replace("-", "")],
     ["peerId", s.peerId.trim()],
     ["uploadedDir", s.uploadedDir.trim() || DEFAULT_SETTINGS.uploadedDir],
@@ -115,18 +144,37 @@ export async function saveSettings(s: AppSettings): Promise<void> {
       );
     }
   });
+
+  // Токен хранится только в защищённом аппаратном хранилище, никогда в SQLite.
+  const cleanToken = s.vkToken.trim();
+  try {
+    if (cleanToken) {
+      await SecureStore.setItemAsync(SECURE_VK_TOKEN_KEY, cleanToken);
+    } else {
+      await SecureStore.deleteItemAsync(SECURE_VK_TOKEN_KEY);
+    }
+  } catch (error) {
+    console.warn("SecureStore write failed; token was not persisted:", error);
+  }
+  // Очистка остатка старого ключа, если он ещё не был удалён при миграции.
+  await db.runAsync("DELETE FROM settings WHERE key = 'vkToken'");
 }
 
 export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
   const db = await getDb();
-  await db.withTransactionAsync(async () => {
+  if (!docs.length) {
     await db.runAsync("DELETE FROM cloud_docs");
-    const statement = await db.prepareAsync(`
-      INSERT OR REPLACE INTO cloud_docs
-      (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    try {
+    return;
+  }
+
+  const statement = await db.prepareAsync(`
+    INSERT OR REPLACE INTO cloud_docs
+    (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  try {
+    await db.withTransactionAsync(async () => {
+      await db.runAsync("DELETE FROM cloud_docs");
       for (const d of docs) {
         await statement.executeAsync(
           d.msg_id,
@@ -143,10 +191,10 @@ export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
           d.tags_json,
         );
       }
-    } finally {
-      await statement.finalizeAsync();
-    }
-  });
+    });
+  } finally {
+    await statement.finalizeAsync();
+  }
 }
 
 export async function upsertCloudDoc(d: CloudDoc): Promise<void> {
