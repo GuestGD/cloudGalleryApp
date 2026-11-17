@@ -9,6 +9,17 @@ export const VK_CLOUD_DIR = "file:///storage/emulated/0/Pictures/vkCloud";
 // чтобы параллельные потоки скачивания не создали дубликаты альбома.
 const albumMutex = createMutex();
 
+const PHOTO_SET = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "heic",
+  "heif",
+  "gif",
+]);
+const VIDEO_SET = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
+
 export function getSafeDownloadName(title: string, ext?: string): string {
   let base = (title || "file").replace(/[\\/:*?"<>|]/g, "_").trim();
   const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
@@ -22,8 +33,13 @@ export function isFileInVkCloud(title: string, ext?: string): boolean {
   try {
     const dir = new Directory(VK_CLOUD_DIR);
     if (!dir.exists) return false;
-    const name = getSafeDownloadName(title, ext);
-    return new File(dir, name).exists;
+    const target = getSafeDownloadName(title, ext).toLowerCase();
+    for (const entry of dir.list()) {
+      if (entry instanceof File && entry.name.toLowerCase() === target) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -31,6 +47,8 @@ export function isFileInVkCloud(title: string, ext?: string): boolean {
 
 export async function getVkCloudDownloadedSet(): Promise<Set<string>> {
   const set = new Set<string>();
+
+  // 1. Читаем из физической директории (если есть доступ к файловой системе)
   try {
     const dir = new Directory(VK_CLOUD_DIR);
     if (dir.exists) {
@@ -39,10 +57,10 @@ export async function getVkCloudDownloadedSet(): Promise<Set<string>> {
           set.add(item.name.toLowerCase());
         }
       }
-      return set;
     }
   } catch {}
 
+  // 2. Дополняем данными из MediaStore через MediaLibrary (без выхода из первого блока)
   try {
     const album = await MediaLibrary.getAlbumAsync("vkCloud");
     if (album) {
@@ -85,14 +103,20 @@ export async function downloadDocToVkCloud(
   }
 
   const safeName = getSafeDownloadName(title, ext);
-  // Уникальное имя временного файла — параллельные потоки не перезапишут друг друга.
-  const tmpName = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 10)}_${safeName}`;
-  const tmp = new File(Paths.cache, tmpName);
+  const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const isMedia = PHOTO_SET.has(cleanExt) || VIDEO_SET.has(cleanExt);
+
+  // Временная папка с уникальным именем, внутри — файл с оригинальным именем safeName.
+  // Тогда MediaStore на Android получит настоящее имя файла, а не tmp_...
+  const tmpDirName = "dl_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+  const tmpDir = new Directory(Paths.cache, tmpDirName);
+  tmpDir.create({ intermediates: true, idempotent: true });
+  const tmpFile = new File(tmpDir, safeName);
   try {
-    if (tmp.exists) tmp.delete();
+    if (tmpFile.exists) tmpFile.delete();
   } catch {}
 
-  const resumable = LegacyFS.createDownloadResumable(url, tmp.uri, {}, (p) => {
+  const resumable = LegacyFS.createDownloadResumable(url, tmpFile.uri, {}, (p) => {
     if (onProgress && p.totalBytesExpectedToWrite > 0) {
       onProgress(
         Math.min(1, p.totalBytesWritten / p.totalBytesExpectedToWrite),
@@ -108,19 +132,32 @@ export async function downloadDocToVkCloud(
       throw new Error(`HTTP ${res?.status ?? "unknown"}`);
     }
 
-    await albumMutex.runExclusive(async () => {
-      const asset = await MediaLibrary.createAssetAsync(res.uri);
-      const album = await MediaLibrary.getAlbumAsync("vkCloud");
-      if (album) {
-        await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-      } else {
-        await MediaLibrary.createAlbumAsync("vkCloud", asset, false);
+    if (isMedia) {
+      await albumMutex.runExclusive(async () => {
+        const asset = await MediaLibrary.createAssetAsync(res.uri);
+        const album = await MediaLibrary.getAlbumAsync("vkCloud");
+        if (album) {
+          await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
+        } else {
+          await MediaLibrary.createAlbumAsync("vkCloud", asset, false);
+        }
+      });
+    } else {
+      // Не-медиа (архив, PDF, документ и т. д.) — сохраняем напрямую в папку vkCloud,
+      // MediaLibrary поддерживает только фото и видео.
+      // File#move синхронный, принимает только целевую Directory/File (нет опции overwrite).
+      const destDir = new Directory(VK_CLOUD_DIR);
+      destDir.create({ intermediates: true, idempotent: true });
+      const destFile = new File(destDir, safeName);
+      if (destFile.exists) {
+        destFile.delete();
       }
-    });
+      tmpFile.move(destDir);
+    }
   } finally {
     registerCancel?.(null);
     try {
-      if (tmp.exists) tmp.delete();
+      if (tmpDir.exists) tmpDir.delete();
     } catch {}
   }
 

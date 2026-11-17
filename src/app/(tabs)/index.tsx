@@ -170,14 +170,12 @@ export default function DeviceTabScreen() {
   const scanCacheRef = useRef<Map<string, { dirs: DirEntry[]; media: MediaEntry[] }>>(
     new Map(),
   );
-  const cloudMatchesLoadedRef = useRef(false);
   const stopUploadRef = useRef(false);
   const uploadDoneRef = useRef(0);
 
   const loadCloudMatches = useCallback(async () => {
     const matches = await getCloudMatchSet();
     setCloudMatches(matches);
-    cloudMatchesLoadedRef.current = true;
   }, []);
 
   const scanFolder = useCallback(
@@ -315,9 +313,7 @@ export default function DeviceTabScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      if (!cloudMatchesLoadedRef.current) {
-        loadCloudMatches();
-      }
+      loadCloudMatches();
       readFolder(currentPath, false);
     }, [currentPath, loadCloudMatches, readFolder]),
   );
@@ -687,6 +683,7 @@ export default function DeviceTabScreen() {
         data={sortedMedia}
         numColumns={3}
         keyExtractor={(item) => item.uri}
+        extraData={{ selectMode, selected, cloudMatches }}
         ListHeaderComponent={
           dirs.length > 0 ? (
             <View style={styles.dirsWrap}>
