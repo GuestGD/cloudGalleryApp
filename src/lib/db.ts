@@ -306,3 +306,8 @@ export async function removePendingChat(pkey: string): Promise<void> {
   const db = await getDb();
   await db.runAsync("DELETE FROM pending_chat WHERE pkey = ?", pkey);
 }
+
+export async function clearCloudDocs(): Promise<void> {
+  const db = await getDb();
+  await db.runAsync("DELETE FROM cloud_docs");
+}

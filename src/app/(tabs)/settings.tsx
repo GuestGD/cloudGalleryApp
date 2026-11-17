@@ -14,7 +14,7 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { loadSettings, saveSettings } from "../../lib/db";
+import { loadSettings, saveSettings, clearCloudDocs } from "../../lib/db";
 import { detectPeerId } from "../../lib/vk";
 
 export default function SettingsScreen() {
@@ -27,6 +27,8 @@ export default function SettingsScreen() {
   const [moveAfterUpload, setMoveAfterUpload] = useState(true);
   const [jsonInput, setJsonInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadedGroupId, setLoadedGroupId] = useState("");
+  const [loadedPeerId, setLoadedPeerId] = useState("");
 
   useEffect(() => {
     loadSettings().then((s) => {
@@ -35,6 +37,8 @@ export default function SettingsScreen() {
       setPeerId(s.peerId);
       setUploadedDir(s.uploadedDir);
       setMoveAfterUpload(s.moveAfterUpload);
+      setLoadedGroupId(s.groupId);
+      setLoadedPeerId(s.peerId);
     });
   }, []);
 
@@ -73,6 +77,8 @@ export default function SettingsScreen() {
         resolvedPeer = String(detected);
         setPeerId(resolvedPeer);
       }
+      const chatChanged =
+        groupId !== loadedGroupId || resolvedPeer !== loadedPeerId;
       await saveSettings({
         vkToken: cleanToken,
         groupId,
@@ -80,7 +86,17 @@ export default function SettingsScreen() {
         uploadedDir,
         moveAfterUpload,
       });
-      Alert.alert("Успех", `Настройки сохранены!\npeer_id = ${resolvedPeer}`);
+      if (chatChanged) {
+        await clearCloudDocs();
+        setLoadedGroupId(groupId);
+        setLoadedPeerId(resolvedPeer);
+        Alert.alert(
+          "Chat settings changed",
+          "Cloud index was reset. Please run sync on the Cloud tab.",
+        );
+      } else {
+        Alert.alert("Успех", `Настройки сохранены!\npeer_id = ${resolvedPeer}`);
+      }
     } catch (e: any) {
       Alert.alert("Ошибка VK API", e?.message ?? String(e));
     } finally {

@@ -29,3 +29,8 @@ export function getViewerSession(): {
 export function removeViewerItemByMsgId(msgId: number): void {
   currentItems = currentItems.filter((item) => item.msgId !== msgId);
 }
+
+export function clearViewerSession(): void {
+  currentItems = [];
+  currentInitialIndex = 0;
+}

@@ -30,6 +30,7 @@ import {
   isFileInVkCloud,
 } from "../lib/downloads";
 import {
+  clearViewerSession,
   getViewerSession,
   removeViewerItemByMsgId,
   ViewerItem,
@@ -166,17 +167,19 @@ function VideoSlide({
   height: number;
   isActive: boolean;
 }) {
-  const player = useVideoPlayer(uri, (p) => {
+  const player = useVideoPlayer(isActive ? uri : null, (p) => {
     p.loop = false;
   });
 
   useEffect(() => {
     if (isActive) {
+      player.replace(uri);
       player.play();
     } else {
       player.pause();
+      player.replace(null);
     }
-  }, [isActive, player]);
+  }, [isActive, player, uri]);
 
   return (
     <View style={{ width, height }}>
@@ -214,6 +217,12 @@ export default function ViewerScreen() {
     }
     setIsDownloaded(isFileInVkCloud(current.title, current.ext));
   }, [current]);
+
+  useEffect(() => {
+    return () => {
+      clearViewerSession();
+    };
+  }, []);
 
   const handleZoomChange = useCallback((zoomed: boolean) => {
     setIsZoomed(zoomed);
@@ -283,8 +292,9 @@ export default function ViewerScreen() {
               router.back();
               return;
             }
+            setIsZoomed(false);
             setItems(next);
-            setActiveIndex((idx) => Math.min(idx, next.length - 1));
+            setActiveIndex((prev) => Math.min(prev, next.length - 1));
           } catch (e: any) {
             Alert.alert("Ошибка", e?.message ?? String(e));
           }
