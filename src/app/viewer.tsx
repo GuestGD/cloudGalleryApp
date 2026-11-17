@@ -1,6 +1,5 @@
-import { File, Paths } from "expo-file-system";
+import { Ionicons } from "@expo/vector-icons";
 import { Image } from "expo-image";
-import * as MediaLibrary from "expo-media-library/legacy";
 import { Stack, useRouter } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -24,6 +23,11 @@ import Animated, {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { scheduleOnRN } from "react-native-worklets";
 import { loadSettings, removeCloudDocByMsgId } from "../lib/db";
+import {
+  downloadDocToVkCloud,
+  ensureDownloadPermission,
+  isFileInVkCloud,
+} from "../lib/downloads";
 import {
   getViewerSession,
   removeViewerItemByMsgId,
@@ -196,48 +200,46 @@ export default function ViewerScreen() {
   const [activeIndex, setActiveIndex] = useState(session.initialIndex);
   const [isZoomed, setIsZoomed] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [downloadPct, setDownloadPct] = useState(0);
+  const [isDownloaded, setIsDownloaded] = useState(false);
 
   const current = items[activeIndex];
+
+  useEffect(() => {
+    if (!current || current.isLocal) {
+      setIsDownloaded(false);
+      return;
+    }
+    setIsDownloaded(isFileInVkCloud(current.title, current.ext));
+  }, [current]);
 
   const handleZoomChange = useCallback((zoomed: boolean) => {
     setIsZoomed(zoomed);
   }, []);
 
   const handleDownload = async () => {
-    if (!current) return;
+    if (!current || isDownloaded || downloading) return;
     setDownloading(true);
+    setDownloadPct(0);
     try {
-      const perm = await MediaLibrary.getPermissionsAsync(true);
-      if (!perm.granted) {
-        const req = await MediaLibrary.requestPermissionsAsync(true);
-        if (!req.granted) {
-          Alert.alert("Нет доступа", "Разреши сохранение в галерею.");
-          return;
-        }
+      const ok = await ensureDownloadPermission();
+      if (!ok) {
+        Alert.alert("Нет доступа", "Разреши сохранение в галерею.");
+        return;
       }
 
-      const safeName = (
-        current.title || `file.${current.ext || "bin"}`
-      ).replace(/[\\/:*?"<>|]/g, "_");
-      const tmp = new File(Paths.cache, safeName);
-      await File.downloadFileAsync(current.url, tmp, { idempotent: true });
-
-      const asset = await MediaLibrary.createAssetAsync(tmp.uri);
-      const album = await MediaLibrary.getAlbumAsync("vkCloud");
-      if (album) {
-        await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-      } else {
-        await MediaLibrary.createAlbumAsync("vkCloud", asset, false);
-      }
-      try {
-        if (tmp.exists) tmp.delete();
-      } catch {}
-
-      Alert.alert("Скачано", `Сохранено в Pictures/vkCloud/${safeName}`);
+      await downloadDocToVkCloud(
+        current.url,
+        current.title,
+        current.ext,
+        (frac) => setDownloadPct(Math.round(frac * 100)),
+      );
+      setIsDownloaded(true);
     } catch (e: any) {
       Alert.alert("Ошибка скачивания", e?.message ?? String(e));
     } finally {
       setDownloading(false);
+      setDownloadPct(0);
     }
   };
 
@@ -338,12 +340,22 @@ export default function ViewerScreen() {
         {!current.isLocal ? (
           <View style={styles.actions}>
             <Pressable
-              style={styles.btn}
+              style={[styles.btn, isDownloaded && styles.btnDone]}
               onPress={handleDownload}
-              disabled={downloading}
+              disabled={downloading || isDownloaded}
             >
               {downloading ? (
-                <ActivityIndicator size="small" color="#fff" />
+                <View style={styles.btnContent}>
+                  <ActivityIndicator size="small" color="#fff" />
+                  <Text style={styles.btnTxt}>
+                    {downloadPct > 0 ? `${downloadPct}%` : "Скачиваю..."}
+                  </Text>
+                </View>
+              ) : isDownloaded ? (
+                <View style={styles.btnContent}>
+                  <Ionicons name="checkmark-circle" size={16} color="#fff" />
+                  <Text style={styles.btnTxt}>Скачано в Pictures/vkCloud</Text>
+                </View>
               ) : (
                 <Text style={styles.btnTxt}>Скачать в Pictures/vkCloud</Text>
               )}
@@ -383,6 +395,15 @@ const styles = StyleSheet.create({
     padding: 12,
     borderRadius: 8,
     alignItems: "center",
+    justifyContent: "center",
+  },
+  btnDone: {
+    backgroundColor: "#1f8f4e",
+  },
+  btnContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   btnDanger: {
     backgroundColor: "#b83535",
@@ -390,6 +411,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     borderRadius: 8,
     alignItems: "center",
+    justifyContent: "center",
   },
   btnTxt: { color: "#fff", fontWeight: "600", fontSize: 13 },
 });

@@ -2,10 +2,11 @@ import { Ionicons } from "@expo/vector-icons";
 import { FlashList } from "@shopify/flash-list";
 import { Image } from "expo-image";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -20,6 +21,12 @@ import {
   loadSettings,
   replaceCloudDocs,
 } from "../../lib/db";
+import {
+  downloadDocToVkCloud,
+  ensureDownloadPermission,
+  getSafeDownloadName,
+  getVkCloudDownloadedSet,
+} from "../../lib/downloads";
 import { setViewerSession } from "../../lib/viewerStore";
 import { formatBytes, syncCloudFromVk } from "../../lib/vk";
 
@@ -32,21 +39,52 @@ export default function CloudScreen() {
   const itemSize = Math.floor((width - 8) / 3);
 
   const [docs, setDocs] = useState<CloudDoc[]>([]);
+  const [downloadedNames, setDownloadedNames] = useState<Set<string>>(
+    new Set(),
+  );
   const [query, setQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string>("all");
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [syncing, setSyncing] = useState(false);
   const [progressText, setProgressText] = useState("");
 
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+
+  const [downloadingBatch, setDownloadingBatch] = useState(false);
+  const [batchStatus, setBatchStatus] = useState("");
+  const [batchPct, setBatchPct] = useState(0);
+  const [batchBanner, setBatchBanner] = useState("");
+  const cancelBatchRef = useRef(false);
+  const activeCancelFnRef = useRef<(() => Promise<void>) | null>(null);
+
   const loadLocal = useCallback(async () => {
-    const rows = await getCloudDocs();
+    const [rows, dlSet] = await Promise.all([
+      getCloudDocs(),
+      getVkCloudDownloadedSet(),
+    ]);
     setDocs(rows);
+    setDownloadedNames(dlSet);
   }, []);
 
   useFocusEffect(
     useCallback(() => {
       loadLocal();
     }, [loadLocal]),
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+        if (selectMode) {
+          setSelectMode(false);
+          setSelectedKeys(new Set());
+          return true;
+        }
+        return false;
+      });
+      return () => sub.remove();
+    }, [selectMode]),
   );
 
   const handleSync = async () => {
@@ -122,10 +160,43 @@ export default function CloudScreen() {
     [filtered],
   );
 
+  const selectedBytes = useMemo(
+    () =>
+      filtered
+        .filter((d) => selectedKeys.has(d.doc_key))
+        .reduce((acc, d) => acc + d.size, 0),
+    [filtered, selectedKeys],
+  );
+
   const cycleSort = () => {
     setSortMode((prev) =>
       prev === "newest" ? "size" : prev === "size" ? "name" : "newest",
     );
+  };
+
+  const toggleKey = (docKey: string) => {
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(docKey)) next.delete(docKey);
+      else next.add(docKey);
+      if (next.size === 0) setSelectMode(false);
+      return next;
+    });
+  };
+
+  const toggleSelectMode = () => {
+    if (selectMode) {
+      setSelectMode(false);
+      setSelectedKeys(new Set());
+    } else {
+      setSelectMode(true);
+    }
+  };
+
+  const selectAllFiltered = () => {
+    if (!filtered.length) return;
+    setSelectMode(true);
+    setSelectedKeys(new Set(filtered.map((d) => d.doc_key)));
   };
 
   const openViewer = (index: number) => {
@@ -141,6 +212,72 @@ export default function CloudScreen() {
       index,
     );
     router.push("/viewer");
+  };
+
+  const handleStopBatch = async () => {
+    cancelBatchRef.current = true;
+    try {
+      await activeCancelFnRef.current?.();
+    } catch {}
+  };
+
+  const handleBatchDownload = async () => {
+    const chosen = filtered.filter((d) => selectedKeys.has(d.doc_key));
+    if (!chosen.length || downloadingBatch) return;
+
+    const okPerm = await ensureDownloadPermission();
+    if (!okPerm) {
+      Alert.alert("Нет доступа", "Разреши сохранение в галерею.");
+      return;
+    }
+
+    cancelBatchRef.current = false;
+    setDownloadingBatch(true);
+    setBatchBanner("");
+    let ok = 0;
+    let already = 0;
+    let failed = 0;
+
+    try {
+      for (let i = 0; i < chosen.length; i++) {
+        if (cancelBatchRef.current) break;
+        const item = chosen[i];
+        setBatchPct(0);
+        setBatchStatus(`[${i + 1}/${chosen.length}] ${item.title}`);
+
+        try {
+          const res = await downloadDocToVkCloud(
+            item.url,
+            item.title,
+            item.ext,
+            (frac) => setBatchPct(Math.round(frac * 100)),
+            (fn) => {
+              activeCancelFnRef.current = fn;
+            },
+          );
+          if (res === "already") already++;
+          else ok++;
+        } catch {
+          if (cancelBatchRef.current) break;
+          failed++;
+        }
+      }
+    } finally {
+      activeCancelFnRef.current = null;
+      setDownloadingBatch(false);
+      setBatchStatus("");
+      setBatchPct(0);
+      setSelectMode(false);
+      setSelectedKeys(new Set());
+
+      const dlSet = await getVkCloudDownloadedSet();
+      setDownloadedNames(dlSet);
+
+      const stoppedTxt = cancelBatchRef.current ? " (остановлено)" : "";
+      setBatchBanner(
+        `Скачивание${stoppedTxt}: новых ${ok}, уже на устройстве ${already}, ошибок ${failed}`,
+      );
+    }
   };
 
   return (
@@ -162,6 +299,16 @@ export default function CloudScreen() {
                 ? "Размер"
                 : "Имя"}
           </Text>
+        </Pressable>
+        <Pressable
+          style={[styles.iconBtn, selectMode && styles.iconBtnActive]}
+          onPress={toggleSelectMode}
+        >
+          <Ionicons
+            name="checkbox-outline"
+            size={18}
+            color={selectMode ? "#fff" : "#f0f4f8"}
+          />
         </Pressable>
         <Pressable
           style={[styles.syncBtn, syncing && { opacity: 0.6 }]}
@@ -201,24 +348,66 @@ export default function CloudScreen() {
         ))}
       </ScrollView>
 
-      <Text style={styles.stats}>
-        {progressText
-          ? `Синхронизация: ${progressText}`
-          : `Показано: ${filtered.length} · ${formatBytes(totalBytes)}`}
-      </Text>
+      <View style={styles.statsRow}>
+        <Text style={styles.stats}>
+          {progressText
+            ? `Синхронизация: ${progressText}`
+            : `Показано: ${filtered.length} · ${formatBytes(totalBytes)}`}
+        </Text>
+        {selectMode ? (
+          <Pressable style={styles.selectAllBtn} onPress={selectAllFiltered}>
+            <Text style={styles.selectAllTxt}>
+              Выбрать все ({filtered.length})
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {downloadingBatch ? (
+        <View style={styles.progressBox}>
+          <ActivityIndicator size="small" color="#4ea1ff" />
+          <Text style={styles.progressTxt} numberOfLines={1}>
+            {batchStatus} {batchPct > 0 ? `· ${batchPct}%` : ""}
+          </Text>
+          <Pressable style={styles.stopBtn} onPress={handleStopBatch}>
+            <Text style={styles.stopTxt}>Стоп</Text>
+          </Pressable>
+        </View>
+      ) : batchBanner ? (
+        <Pressable style={styles.bannerBox} onPress={() => setBatchBanner("")}>
+          <Ionicons name="checkmark-circle" size={16} color="#58d68d" />
+          <Text style={styles.bannerTxt}>{batchBanner}</Text>
+          <Ionicons name="close" size={16} color="#8a96a8" />
+        </Pressable>
+      ) : null}
 
       <FlashList
         data={filtered}
         numColumns={3}
+        extraData={{ selectMode, selectedKeys, downloadedNames }}
         keyExtractor={(item) => item.doc_key}
         renderItem={({ item, index }) => {
           const isVideo = VIDEO_EXTS.has(item.ext);
+          const isSelected = selectedKeys.has(item.doc_key);
+          const safeName = getSafeDownloadName(
+            item.title,
+            item.ext,
+          ).toLowerCase();
+          const isOnDevice = downloadedNames.has(safeName);
+
           return (
             <Pressable
               style={{ width: itemSize, height: itemSize, padding: 1.5 }}
-              onPress={() => openViewer(index)}
+              onPress={() => {
+                if (selectMode) toggleKey(item.doc_key);
+                else openViewer(index);
+              }}
+              onLongPress={() => {
+                setSelectMode(true);
+                toggleKey(item.doc_key);
+              }}
             >
-              <View style={styles.tile}>
+              <View style={[styles.tile, isSelected && styles.tileSelected]}>
                 {item.preview_url ? (
                   <Image
                     source={{ uri: item.preview_url }}
@@ -238,6 +427,26 @@ export default function CloudScreen() {
                     </Text>
                   </View>
                 )}
+
+                {isOnDevice ? (
+                  <View style={styles.downloadedMark}>
+                    <Ionicons name="checkmark" size={13} color="#fff" />
+                  </View>
+                ) : null}
+
+                {selectMode ? (
+                  <View
+                    style={[
+                      styles.checkMark,
+                      isSelected && styles.checkMarkActive,
+                    ]}
+                  >
+                    {isSelected ? (
+                      <Ionicons name="checkmark" size={14} color="#fff" />
+                    ) : null}
+                  </View>
+                ) : null}
+
                 <View style={styles.badge}>
                   <Text style={styles.badgeText}>
                     {isVideo ? "▶ " : ""}
@@ -255,6 +464,34 @@ export default function CloudScreen() {
           </Text>
         }
       />
+
+      {selectMode && selectedKeys.size > 0 ? (
+        <View style={styles.bottomBar}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.bottomTitle}>
+              Выбрано: {selectedKeys.size} · {formatBytes(selectedBytes)}
+            </Text>
+          </View>
+          <Pressable
+            style={styles.cancelBtn}
+            onPress={() => {
+              setSelectMode(false);
+              setSelectedKeys(new Set());
+            }}
+            disabled={downloadingBatch}
+          >
+            <Text style={styles.btnTxt}>Отмена</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.downloadBtn, downloadingBatch && { opacity: 0.6 }]}
+            onPress={handleBatchDownload}
+            disabled={downloadingBatch}
+          >
+            <Ionicons name="download-outline" size={16} color="#fff" />
+            <Text style={styles.btnTxt}>Скачать</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -280,6 +517,9 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 8,
   },
+  iconBtnActive: {
+    backgroundColor: "#2d7ff9",
+  },
   sortTxt: { color: "#f0f4f8", fontSize: 12 },
   syncBtn: {
     backgroundColor: "#2d7ff9",
@@ -296,18 +536,55 @@ const styles = StyleSheet.create({
   },
   chipActive: { backgroundColor: "#2d7ff9" },
   chipText: { color: "#e1e7ef", fontSize: 12 },
-  stats: {
-    color: "#8a96a8",
-    fontSize: 12,
+  statsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     paddingHorizontal: 10,
     paddingVertical: 6,
   },
+  stats: { color: "#8a96a8", fontSize: 12 },
+  selectAllBtn: {
+    backgroundColor: "#1e2633",
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  selectAllTxt: { color: "#7cc4ff", fontSize: 12, fontWeight: "600" },
+  progressBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#162235",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  progressTxt: { color: "#9ecbff", fontSize: 13, flex: 1 },
+  stopBtn: {
+    backgroundColor: "#b83535",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  stopTxt: { color: "#fff", fontSize: 12, fontWeight: "600" },
+  bannerBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#13261d",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  bannerTxt: { color: "#b6f0cb", fontSize: 12, flex: 1 },
   tile: {
     flex: 1,
     backgroundColor: "#171c26",
     borderRadius: 4,
     overflow: "hidden",
+    borderWidth: 2,
+    borderColor: "transparent",
   },
+  tileSelected: { borderColor: "#4ea1ff" },
   thumb: { width: "100%", height: "100%" },
   placeholder: {
     flex: 1,
@@ -317,6 +594,31 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   tileName: { color: "#a5b1c2", fontSize: 10, textAlign: "center" },
+  downloadedMark: {
+    position: "absolute",
+    top: 4,
+    left: 4,
+    backgroundColor: "rgba(31, 143, 78, 0.9)",
+    borderRadius: 10,
+    padding: 3,
+  },
+  checkMark: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: "#fff",
+    backgroundColor: "rgba(0,0,0,0.45)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  checkMarkActive: {
+    backgroundColor: "#2d7ff9",
+    borderColor: "#2d7ff9",
+  },
   badge: {
     position: "absolute",
     bottom: 3,
@@ -333,4 +635,31 @@ const styles = StyleSheet.create({
     marginTop: 40,
     paddingHorizontal: 24,
   },
+  bottomBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#141820",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: "#232a36",
+  },
+  bottomTitle: { color: "#f0f4f8", fontSize: 13, fontWeight: "600" },
+  cancelBtn: {
+    backgroundColor: "#263040",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  downloadBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#2d7ff9",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  btnTxt: { color: "#fff", fontSize: 13, fontWeight: "600" },
 });
