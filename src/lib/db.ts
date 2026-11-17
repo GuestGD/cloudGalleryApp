@@ -23,6 +23,14 @@ export interface CloudDoc {
   tags_json: string;
 }
 
+export interface PendingChatRow {
+  pkey: string;
+  attach: string;
+  title: string;
+  size: number;
+  folder: string;
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   vkToken: "",
   groupId: "",
@@ -135,6 +143,27 @@ export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
   });
 }
 
+export async function upsertCloudDoc(d: CloudDoc): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR REPLACE INTO cloud_docs
+     (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    d.msg_id,
+    d.doc_key,
+    d.owner_id,
+    d.doc_id,
+    d.title,
+    d.size,
+    d.ext,
+    d.date,
+    d.url,
+    d.preview_url,
+    d.text,
+    d.tags_json,
+  );
+}
+
 export async function getCloudDocs(): Promise<CloudDoc[]> {
   const db = await getDb();
   return db.getAllAsync<CloudDoc>(
@@ -142,7 +171,44 @@ export async function getCloudDocs(): Promise<CloudDoc[]> {
   );
 }
 
+export async function getCloudMatchSet(): Promise<Set<string>> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ title: string; size: number }>(
+    "SELECT title, size FROM cloud_docs",
+  );
+  return new Set(rows.map((r) => `${r.title}|${r.size}`));
+}
+
 export async function removeCloudDocByMsgId(msgId: number): Promise<void> {
   const db = await getDb();
   await db.runAsync("DELETE FROM cloud_docs WHERE msg_id = ?", msgId);
+}
+
+export async function getPendingChat(
+  pkey: string,
+): Promise<PendingChatRow | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<PendingChatRow>(
+    "SELECT * FROM pending_chat WHERE pkey = ?",
+    pkey,
+  );
+  return row ?? null;
+}
+
+export async function savePendingChat(row: PendingChatRow): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR REPLACE INTO pending_chat (pkey, attach, title, size, folder)
+     VALUES (?, ?, ?, ?, ?)`,
+    row.pkey,
+    row.attach,
+    row.title,
+    row.size,
+    row.folder,
+  );
+}
+
+export async function removePendingChat(pkey: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync("DELETE FROM pending_chat WHERE pkey = ?", pkey);
 }

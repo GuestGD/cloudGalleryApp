@@ -1,60 +1,294 @@
+import { Ionicons } from "@expo/vector-icons";
 import { FlashList } from "@shopify/flash-list";
-import { Directory } from "expo-file-system";
+import { Directory, File } from "expo-file-system";
+import { Image } from "expo-image";
 import * as IntentLauncher from "expo-intent-launcher";
-import * as MediaLibrary from "expo-media-library";
-import { useFocusEffect } from "expo-router";
-import { useCallback, useState } from "react";
+import * as MediaLibrary from "expo-media-library/legacy";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
+  Alert,
+  BackHandler,
   Linking,
   PermissionsAndroid,
   Platform,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
+import {
+  getCloudMatchSet,
+  getPendingChat,
+  loadSettings,
+  removePendingChat,
+  savePendingChat,
+  upsertCloudDoc,
+} from "../../lib/db";
+import { setViewerSession } from "../../lib/viewerStore";
+import {
+  buildDocMessage,
+  docEternalUrl,
+  docToAttachment,
+  docToCloudDoc,
+  FloodControlError,
+  formatBytes,
+  sendDocMessage,
+  uploadFileToDocs,
+} from "../../lib/vk";
+
+const ROOT_PATH = "/storage/emulated/0";
+const PHOTO_EXTS = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "heic",
+  "heif",
+  "gif",
+]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
+const SUPPORTED_EXTS = new Set([...PHOTO_EXTS, ...VIDEO_EXTS]);
+
+type SortMode = "size" | "newest" | "name";
+
+interface DirEntry {
+  name: string;
+  path: string;
+  uri: string;
+}
+
+interface MediaEntry {
+  name: string;
+  path: string;
+  uri: string;
+  ext: string;
+  size: number;
+  mtimeSec: number;
+  isVideo: boolean;
+}
+
+const SHORTCUTS = [
+  { label: "Корень", path: ROOT_PATH },
+  { label: "Camera", path: `${ROOT_PATH}/DCIM/Camera` },
+  { label: "Pictures", path: `${ROOT_PATH}/Pictures` },
+  { label: "Download", path: `${ROOT_PATH}/Download` },
+  { label: "vkUploaded", path: `${ROOT_PATH}/Pictures/vkUploaded` },
+];
+
+function toFileUri(path: string): string {
+  return path.startsWith("file://") ? path : `file://${path}`;
+}
+
+function getExt(name: string): string {
+  const idx = name.lastIndexOf(".");
+  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
+}
+
+function buildUniqueName(name: string): string {
+  const idx = name.lastIndexOf(".");
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(
+    d.getDate(),
+  ).padStart(2, "0")}_${String(d.getHours()).padStart(2, "0")}${String(
+    d.getMinutes(),
+  ).padStart(2, "0")}${String(d.getSeconds()).padStart(2, "0")}`;
+  if (idx < 0) return `${name}_${stamp}`;
+  return `${name.slice(0, idx)}_${stamp}${name.slice(idx)}`;
+}
+
+async function moveFileToDir(
+  fileUri: string,
+  targetDirPath: string,
+): Promise<void> {
+  const srcFile = new File(fileUri);
+  if (!srcFile.exists) return;
+
+  const cleanDir = targetDirPath.replace(/\/+$/, "");
+  const destDir = new Directory(toFileUri(cleanDir));
+
+  try {
+    if (!destDir.exists) {
+      destDir.create({ intermediates: true, idempotent: true });
+    }
+    const existing = new File(destDir, srcFile.name);
+    if (existing.exists) {
+      srcFile.rename(buildUniqueName(srcFile.name));
+    }
+    srcFile.move(destDir);
+    return;
+  } catch {
+    const albumName = cleanDir.split("/").pop() || "vkUploaded";
+    const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
+    const album = await MediaLibrary.getAlbumAsync(albumName);
+    if (album) {
+      await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
+    } else {
+      await MediaLibrary.createAlbumAsync(albumName, asset, false);
+    }
+    try {
+      if (srcFile.exists) srcFile.delete();
+    } catch {}
+  }
+}
 
 export default function DeviceTabScreen() {
-  const [folders, setFolders] = useState<string[]>([]);
-  const [status, setStatus] = useState("");
+  const router = useRouter();
+  const { width } = useWindowDimensions();
+  const itemSize = Math.floor((width - 8) / 3);
+  const scanIdRef = useRef(0);
+
+  const [currentPath, setCurrentPath] = useState(ROOT_PATH);
+  const [dirs, setDirs] = useState<DirEntry[]>([]);
+  const [media, setMedia] = useState<MediaEntry[]>([]);
+  const [cloudMatches, setCloudMatches] = useState<Set<string>>(new Set());
+  const [sortMode, setSortMode] = useState<SortMode>("size");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selectMode, setSelectMode] = useState(false);
+  const [hasAccess, setHasAccess] = useState(true);
+  const [loadingFolder, setLoadingFolder] = useState(false);
   const [error, setError] = useState("");
 
-  const readRoot = useCallback(async () => {
-    try {
-      if (Platform.OS === "android" && Number(Platform.Version) < 30) {
-        const hasRead = await PermissionsAndroid.check(
-          PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
-        );
-        const hasWrite = await PermissionsAndroid.check(
-          PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
-        );
-        setStatus(`READ=${String(hasRead)} · WRITE=${String(hasWrite)}`);
-      } else {
-        setStatus(`API ${Platform.Version}`);
-      }
+  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState("");
+  const [uploadPct, setUploadPct] = useState(0);
 
-      const root = new Directory("file:///storage/emulated/0");
-      const items = root.list();
-      setFolders(
-        items.map((x) => `${x instanceof Directory ? "📁" : "📄"} ${x.name}`),
-      );
+  const readFolder = useCallback(
+    async (targetPath: string, refreshCloud = false) => {
+      const myScanId = ++scanIdRef.current;
+      setLoadingFolder(true);
       setError("");
-    } catch (e: any) {
-      setFolders([]);
-      setError(e?.message ?? String(e));
-    }
-  }, []);
+
+      await new Promise((r) => setTimeout(r, 0));
+      if (scanIdRef.current !== myScanId) return;
+
+      try {
+        if (Platform.OS === "android" && Number(Platform.Version) < 30) {
+          const ok = await PermissionsAndroid.check(
+            PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
+          );
+          setHasAccess(ok);
+          if (!ok) {
+            setDirs([]);
+            setMedia([]);
+            setLoadingFolder(false);
+            return;
+          }
+        }
+
+        if (refreshCloud || cloudMatches.size === 0) {
+          const matches = await getCloudMatchSet();
+          if (scanIdRef.current !== myScanId) return;
+          setCloudMatches(matches);
+        }
+
+        const dir = new Directory(toFileUri(targetPath));
+        if (!dir.exists) {
+          setDirs([]);
+          setMedia([]);
+          setError(`Папка не найдена: ${targetPath}`);
+          setLoadingFolder(false);
+          return;
+        }
+
+        const items = dir.list();
+        const nextDirs: DirEntry[] = [];
+        const nextMedia: MediaEntry[] = [];
+        const basePath = targetPath.replace(/\/+$/, "");
+
+        for (let i = 0; i < items.length; i++) {
+          if (i > 0 && i % 40 === 0) {
+            await new Promise((r) => setTimeout(r, 0));
+            if (scanIdRef.current !== myScanId) return;
+          }
+
+          const item = items[i];
+          try {
+            if (item instanceof Directory) {
+              nextDirs.push({
+                name: item.name,
+                path: `${basePath}/${item.name}`,
+                uri: item.uri,
+              });
+            } else if (item instanceof File) {
+              const ext = getExt(item.name);
+              if (!SUPPORTED_EXTS.has(ext)) continue;
+              const rawTime = Number(item.modificationTime ?? 0);
+              const mtimeSec =
+                rawTime > 1e12
+                  ? Math.floor(rawTime / 1000)
+                  : Math.floor(rawTime);
+              nextMedia.push({
+                name: item.name,
+                path: `${basePath}/${item.name}`,
+                uri: item.uri,
+                ext,
+                size: Number(item.size ?? 0),
+                mtimeSec,
+                isVideo: VIDEO_EXTS.has(ext),
+              });
+            }
+          } catch {}
+        }
+
+        if (scanIdRef.current !== myScanId) return;
+        nextDirs.sort((a, b) => a.name.localeCompare(b.name));
+        setDirs(nextDirs);
+        setMedia(nextMedia);
+        setHasAccess(true);
+      } catch (e: any) {
+        if (scanIdRef.current !== myScanId) return;
+        setHasAccess(false);
+        setError(e?.message ?? String(e));
+      } finally {
+        if (scanIdRef.current === myScanId) {
+          setLoadingFolder(false);
+        }
+      }
+    },
+    [cloudMatches.size],
+  );
 
   useFocusEffect(
     useCallback(() => {
-      readRoot();
-    }, [readRoot]),
+      readFolder(currentPath, true);
+    }, [currentPath, readFolder]),
+  );
+
+  const navigateTo = useCallback((path: string) => {
+    setSelectMode(false);
+    setSelected(new Set());
+    setDirs([]);
+    setMedia([]);
+    setCurrentPath(path);
+  }, []);
+
+  const goUp = useCallback(() => {
+    if (selectMode) {
+      setSelectMode(false);
+      setSelected(new Set());
+      return true;
+    }
+    if (currentPath === ROOT_PATH) return false;
+    const parent =
+      currentPath.slice(0, currentPath.lastIndexOf("/")) || ROOT_PATH;
+    navigateTo(parent.length < ROOT_PATH.length ? ROOT_PATH : parent);
+    return true;
+  }, [currentPath, navigateTo, selectMode]);
+
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener("hardwareBackPress", goUp);
+      return () => sub.remove();
+    }, [goUp]),
   );
 
   const requestAccess = async () => {
     try {
       const apiLevel = Number(Platform.Version);
-
       if (apiLevel < 30) {
         const res = await PermissionsAndroid.requestMultiple([
           PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
@@ -62,13 +296,8 @@ export default function DeviceTabScreen() {
         ]);
         const readRes =
           res[PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE];
-        const writeRes =
-          res[PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE];
-        setStatus(`Запрос: READ=${readRes} · WRITE=${writeRes}`);
-
         if (readRes === PermissionsAndroid.RESULTS.GRANTED) {
-          await MediaLibrary.requestPermissionsAsync().catch(() => {});
-          await readRoot();
+          await readFolder(currentPath, true);
           return;
         }
         if (readRes === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
@@ -77,69 +306,536 @@ export default function DeviceTabScreen() {
         return;
       }
 
-      await MediaLibrary.requestPermissionsAsync();
       try {
         await IntentLauncher.startActivityAsync(
           IntentLauncher.ActivityAction.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
           { data: "package:com.anonymous.CloudGalleryApp" },
         );
       } catch {
-        try {
-          await IntentLauncher.startActivityAsync(
-            IntentLauncher.ActivityAction.MANAGE_ALL_FILES_ACCESS_PERMISSION,
-          );
-        } catch {
-          await Linking.openSettings();
-        }
+        await Linking.openSettings();
       }
     } catch (e: any) {
       setError(e?.message ?? String(e));
     }
   };
 
+  const sortedMedia = useMemo(() => {
+    const list = [...media];
+    if (sortMode === "size") {
+      return list.sort((a, b) => b.size - a.size);
+    }
+    if (sortMode === "newest") {
+      return list.sort((a, b) => b.mtimeSec - a.mtimeSec);
+    }
+    return list.sort((a, b) => a.name.localeCompare(b.name));
+  }, [media, sortMode]);
+
+  const cycleSort = () => {
+    setSortMode((p) =>
+      p === "size" ? "newest" : p === "newest" ? "name" : "size",
+    );
+  };
+
+  const toggleItem = (uri: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(uri)) next.delete(uri);
+      else next.add(uri);
+      if (next.size === 0) setSelectMode(false);
+      return next;
+    });
+  };
+
+  const selectTop10NotInCloud = () => {
+    const bySize = [...media]
+      .filter((m) => !cloudMatches.has(`${m.name}|${m.size}`))
+      .sort((a, b) => b.size - a.size)
+      .slice(0, 10);
+    if (!bySize.length) {
+      Alert.alert("Готово", "Все медиа в этой папке уже есть в облаке.");
+      return;
+    }
+    setSelectMode(true);
+    setSelected(new Set(bySize.map((x) => x.uri)));
+  };
+
+  const openMediaViewer = (index: number) => {
+    setViewerSession(
+      sortedMedia.map((m) => ({
+        url: m.uri,
+        title: m.name,
+        ext: m.ext,
+        size: m.size,
+        isLocal: true,
+      })),
+      index,
+    );
+    router.push("/viewer");
+  };
+
+  const handleUploadSelected = async () => {
+    const chosen = sortedMedia.filter((m) => selected.has(m.uri));
+    if (!chosen.length) return;
+
+    const s = await loadSettings();
+    if (!s.vkToken || !s.groupId || !s.peerId) {
+      Alert.alert(
+        "Нет настроек VK",
+        "Сначала заполни токен, ID группы и проверь VK на вкладке Настройки.",
+      );
+      return;
+    }
+
+    const peerId = Number(s.peerId);
+    const matches = await getCloudMatchSet();
+    const alreadyInUploadedDir =
+      currentPath.replace(/\/+$/, "") === s.uploadedDir.replace(/\/+$/, "");
+
+    setUploading(true);
+    let ok = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    try {
+      for (let i = 0; i < chosen.length; i++) {
+        const item = chosen[i];
+        setUploadPct(0);
+        setUploadStatus(`[${i + 1}/${chosen.length}] ${item.name}`);
+
+        try {
+          if (matches.has(`${item.name}|${item.size}`)) {
+            skipped++;
+            if (s.moveAfterUpload && !alreadyInUploadedDir) {
+              await moveFileToDir(item.uri, s.uploadedDir);
+            }
+            continue;
+          }
+
+          const pkey = `${item.name}|${item.size}`;
+          const pending = await getPendingChat(pkey);
+          let attach = pending?.attach ?? "";
+          let savedDoc: any = null;
+
+          if (!attach) {
+            savedDoc = await uploadFileToDocs(
+              s.vkToken,
+              s.groupId,
+              item.uri,
+              item.name,
+              (frac) => setUploadPct(Math.round(frac * 100)),
+            );
+            attach = docToAttachment(savedDoc);
+            await savePendingChat({
+              pkey,
+              attach,
+              title: item.name,
+              size: item.size,
+              folder: currentPath,
+            });
+          }
+
+          const text = buildDocMessage(
+            item.name,
+            item.size,
+            item.ext,
+            item.mtimeSec,
+            currentPath,
+            docEternalUrl(savedDoc ?? attach),
+          );
+
+          const msgId = await sendDocMessage(s.vkToken, peerId, attach, text);
+          await removePendingChat(pkey);
+          matches.add(`${item.name}|${item.size}`);
+
+          if (savedDoc) {
+            await upsertCloudDoc(docToCloudDoc(savedDoc, msgId, text));
+          }
+
+          if (s.moveAfterUpload && !alreadyInUploadedDir) {
+            await moveFileToDir(item.uri, s.uploadedDir);
+          }
+          ok++;
+        } catch (err: any) {
+          failed++;
+          if (err instanceof FloodControlError) {
+            Alert.alert(
+              "Лимит ВК (100 сообщений)",
+              "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы не перезаливаются.",
+            );
+            break;
+          }
+          Alert.alert(`Ошибка: ${item.name}`, err?.message ?? String(err));
+        }
+      }
+    } finally {
+      setUploading(false);
+      setUploadStatus("");
+      setUploadPct(0);
+      setSelectMode(false);
+      setSelected(new Set());
+      await readFolder(currentPath, true);
+      Alert.alert(
+        "Загрузка завершена",
+        `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}`,
+      );
+    }
+  };
+
+  const selectedBytes = useMemo(
+    () =>
+      sortedMedia
+        .filter((m) => selected.has(m.uri))
+        .reduce((acc, m) => acc + m.size, 0),
+    [sortedMedia, selected],
+  );
+
+  const relPath =
+    currentPath === ROOT_PATH
+      ? "Внутренняя память"
+      : currentPath.replace(ROOT_PATH, "");
+
   return (
     <View style={styles.root}>
-      <View style={styles.bar}>
-        <Text style={styles.title}>
-          /storage/emulated/0 ({folders.length}) · API {Platform.Version}
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        style={styles.shortcutsBar}
+        contentContainerStyle={styles.shortcutsContent}
+      >
+        {SHORTCUTS.map((sc) => (
+          <Pressable
+            key={sc.path}
+            style={[styles.chip, currentPath === sc.path && styles.chipActive]}
+            onPress={() => navigateTo(sc.path)}
+          >
+            <Text style={styles.chipText}>{sc.label}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+
+      <View style={styles.pathBar}>
+        {currentPath !== ROOT_PATH ? (
+          <Pressable style={styles.upBtn} onPress={goUp}>
+            <Ionicons name="arrow-up" size={16} color="#fff" />
+          </Pressable>
+        ) : null}
+        <Text style={styles.pathText} numberOfLines={1}>
+          {relPath} ({sortedMedia.length})
         </Text>
-        <Pressable style={styles.btn} onPress={requestAccess}>
-          <Text style={styles.btnTxt}>Выдать доступ</Text>
+        {loadingFolder ? (
+          <ActivityIndicator size="small" color="#4ea1ff" />
+        ) : null}
+        <Pressable style={styles.iconBtn} onPress={cycleSort}>
+          <Ionicons name="swap-vertical" size={16} color="#f0f4f8" />
+          <Text style={styles.sortTxt}>
+            {sortMode === "size"
+              ? "Размер"
+              : sortMode === "newest"
+                ? "Новые"
+                : "Имя"}
+          </Text>
+        </Pressable>
+        <Pressable style={styles.iconBtn} onPress={selectTop10NotInCloud}>
+          <Ionicons name="checkmark-done" size={16} color="#7cc4ff" />
+          <Text style={styles.sortTxt}>Топ 10</Text>
         </Pressable>
       </View>
-      {status ? <Text style={styles.status}>{status}</Text> : null}
+
+      {!hasAccess ? (
+        <View style={styles.permBox}>
+          <Text style={styles.permTxt}>Нет доступа к файлам памяти</Text>
+          <Pressable style={styles.btnPrimary} onPress={requestAccess}>
+            <Text style={styles.btnTxt}>Выдать доступ</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {error ? <Text style={styles.err}>{error}</Text> : null}
+
+      {uploading ? (
+        <View style={styles.progressBox}>
+          <ActivityIndicator size="small" color="#4ea1ff" />
+          <Text style={styles.progressTxt} numberOfLines={1}>
+            {uploadStatus} {uploadPct > 0 ? `· ${uploadPct}%` : ""}
+          </Text>
+        </View>
+      ) : null}
+
       <FlashList
-        data={folders}
-        keyExtractor={(item) => item}
-        renderItem={({ item }) => <Text style={styles.row}>{item}</Text>}
+        data={sortedMedia}
+        numColumns={3}
+        keyExtractor={(item) => item.uri}
+        ListHeaderComponent={
+          dirs.length > 0 ? (
+            <View style={styles.dirsWrap}>
+              {dirs.map((d) => (
+                <Pressable
+                  key={d.path}
+                  style={styles.dirRow}
+                  onPress={() => navigateTo(d.path)}
+                >
+                  <Ionicons name="folder" size={20} color="#e8b84b" />
+                  <Text style={styles.dirName} numberOfLines={1}>
+                    {d.name}
+                  </Text>
+                  <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
+                </Pressable>
+              ))}
+            </View>
+          ) : null
+        }
+        renderItem={({ item, index }) => {
+          const isSelected = selected.has(item.uri);
+          const inCloud = cloudMatches.has(`${item.name}|${item.size}`);
+          return (
+            <Pressable
+              style={{ width: itemSize, height: itemSize, padding: 1.5 }}
+              onPress={() => {
+                if (selectMode) toggleItem(item.uri);
+                else openMediaViewer(index);
+              }}
+              onLongPress={() => {
+                setSelectMode(true);
+                toggleItem(item.uri);
+              }}
+            >
+              <View style={[styles.tile, isSelected && styles.tileSelected]}>
+                {item.isVideo ? (
+                  <View style={styles.videoPlaceholder}>
+                    <Ionicons name="videocam" size={28} color="#6f86a6" />
+                    <Text style={styles.videoName} numberOfLines={2}>
+                      {item.name}
+                    </Text>
+                  </View>
+                ) : (
+                  <Image
+                    source={{ uri: item.uri }}
+                    recyclingKey={item.uri}
+                    style={styles.thumb}
+                    contentFit="cover"
+                  />
+                )}
+                {inCloud ? (
+                  <View style={styles.cloudMark}>
+                    <Ionicons name="cloud-done" size={13} color="#fff" />
+                  </View>
+                ) : null}
+                {selectMode ? (
+                  <View
+                    style={[
+                      styles.checkMark,
+                      isSelected && styles.checkMarkActive,
+                    ]}
+                  >
+                    {isSelected ? (
+                      <Ionicons name="checkmark" size={14} color="#fff" />
+                    ) : null}
+                  </View>
+                ) : null}
+                <View style={styles.badge}>
+                  <Text style={styles.badgeText}>
+                    {item.isVideo ? "▶ " : ""}
+                    {formatBytes(item.size)}
+                  </Text>
+                </View>
+              </View>
+            </Pressable>
+          );
+        }}
+        ListEmptyComponent={
+          !loadingFolder && dirs.length === 0 ? (
+            <Text style={styles.empty}>В этой папке нет фото и видео.</Text>
+          ) : null
+        }
       />
+
+      {selectMode && selected.size > 0 ? (
+        <View style={styles.bottomBar}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.bottomTitle}>
+              Выбрано: {selected.size} · {formatBytes(selectedBytes)}
+            </Text>
+          </View>
+          <Pressable
+            style={styles.cancelBtn}
+            onPress={() => {
+              setSelectMode(false);
+              setSelected(new Set());
+            }}
+            disabled={uploading}
+          >
+            <Text style={styles.btnTxt}>Отмена</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.uploadBtn, uploading && { opacity: 0.6 }]}
+            onPress={handleUploadSelected}
+            disabled={uploading}
+          >
+            <Ionicons name="cloud-upload" size={16} color="#fff" />
+            <Text style={styles.btnTxt}>В облако</Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#0e1116", padding: 12 },
-  bar: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 10,
+  root: { flex: 1, backgroundColor: "#0e1116" },
+  shortcutsBar: { maxHeight: 44 },
+  shortcutsContent: { paddingHorizontal: 8, gap: 6, alignItems: "center" },
+  chip: {
+    backgroundColor: "#1a212d",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 16,
   },
-  title: { color: "#f0f4f8", fontWeight: "700", fontSize: 14, flex: 1 },
-  btn: {
+  chipActive: { backgroundColor: "#2d7ff9" },
+  chipText: { color: "#e1e7ef", fontSize: 12 },
+  pathBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 8,
+    paddingBottom: 6,
+    gap: 6,
+  },
+  upBtn: {
+    backgroundColor: "#232c3b",
+    padding: 7,
+    borderRadius: 8,
+  },
+  pathText: { color: "#c7d1de", fontSize: 13, flex: 1, fontWeight: "600" },
+  iconBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "#1e2633",
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  sortTxt: { color: "#f0f4f8", fontSize: 12 },
+  permBox: {
+    margin: 10,
+    padding: 12,
+    backgroundColor: "#1a212d",
+    borderRadius: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  permTxt: { color: "#f0f4f8", fontSize: 13 },
+  btnPrimary: {
     backgroundColor: "#2d7ff9",
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 8,
   },
   btnTxt: { color: "#fff", fontSize: 13, fontWeight: "600" },
-  status: { color: "#7cc4ff", fontSize: 12, marginBottom: 6 },
-  err: { color: "#ff7878", marginBottom: 8 },
-  row: {
-    color: "#d5dde6",
+  err: { color: "#ff7878", paddingHorizontal: 10, paddingBottom: 6 },
+  progressBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#162235",
+    paddingHorizontal: 12,
     paddingVertical: 8,
+  },
+  progressTxt: { color: "#9ecbff", fontSize: 13, flex: 1 },
+  dirsWrap: { paddingHorizontal: 8, paddingBottom: 6 },
+  dirRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
     borderBottomWidth: 1,
-    borderBottomColor: "#1b212c",
+    borderBottomColor: "#181e28",
+  },
+  dirName: { color: "#e5ecf5", fontSize: 14, flex: 1 },
+  tile: {
+    flex: 1,
+    backgroundColor: "#171c26",
+    borderRadius: 4,
+    overflow: "hidden",
+    borderWidth: 2,
+    borderColor: "transparent",
+  },
+  tileSelected: { borderColor: "#4ea1ff" },
+  thumb: { width: "100%", height: "100%" },
+  videoPlaceholder: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 6,
+    gap: 4,
+    backgroundColor: "#141923",
+  },
+  videoName: { color: "#a5b1c2", fontSize: 10, textAlign: "center" },
+  cloudMark: {
+    position: "absolute",
+    top: 4,
+    left: 4,
+    backgroundColor: "rgba(38, 155, 75, 0.88)",
+    borderRadius: 10,
+    padding: 3,
+  },
+  checkMark: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: "#fff",
+    backgroundColor: "rgba(0,0,0,0.45)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  checkMarkActive: {
+    backgroundColor: "#2d7ff9",
+    borderColor: "#2d7ff9",
+  },
+  badge: {
+    position: "absolute",
+    bottom: 3,
+    right: 3,
+    backgroundColor: "rgba(0,0,0,0.68)",
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  badgeText: { color: "#fff", fontSize: 10 },
+  empty: {
+    color: "#8a96a8",
+    textAlign: "center",
+    marginTop: 32,
+  },
+  bottomBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#141820",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: "#232a36",
+  },
+  bottomTitle: { color: "#f0f4f8", fontSize: 13, fontWeight: "600" },
+  cancelBtn: {
+    backgroundColor: "#263040",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  uploadBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#2d7ff9",
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 8,
   },
 });

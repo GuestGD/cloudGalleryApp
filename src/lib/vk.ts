@@ -1,7 +1,28 @@
+import * as LegacyFS from "expo-file-system/legacy";
 import type { CloudDoc } from "./db";
 
 const API_URL = "https://api.vk.com/method/";
 const API_VERSION = "5.131";
+
+const PHOTO_EXTS = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "heic",
+  "heif",
+  "gif",
+]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
+const DATE_RE =
+  /(?:^|[^\d])(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?=$|[^\d])/;
+
+export class FloodControlError extends Error {
+  constructor(msg: string) {
+    super(msg);
+    this.name = "FloodControlError";
+  }
+}
 
 function encodeForm(params: Record<string, string | number>): string {
   return Object.entries(params)
@@ -30,9 +51,12 @@ export async function vkCall<T = any>(
 
   const json = await resp.json();
   if (json.error) {
-    throw new Error(
-      `${method}: ${json.error.error_msg} (${json.error.error_code})`,
-    );
+    const code = Number(json.error.error_code ?? 0);
+    const msg = `${method}: ${json.error.error_msg} (${code})`;
+    if (code === 9) {
+      throw new FloodControlError(msg);
+    }
+    throw new Error(msg);
   }
   return json.response as T;
 }
@@ -51,7 +75,7 @@ export async function detectPeerId(token: string): Promise<number> {
   return (userConv ?? items[0]).conversation.peer.id;
 }
 
-function pickPreviewUrl(doc: any): string {
+export function pickPreviewUrl(doc: any): string {
   const sizes: any[] = doc?.preview?.photo?.sizes ?? [];
   if (!sizes.length) return "";
   const preferred =
@@ -61,10 +85,181 @@ function pickPreviewUrl(doc: any): string {
   return preferred?.src ?? "";
 }
 
-function parseTags(text: string): string[] {
+export function parseTags(text: string): string[] {
   const matches = text.match(/#[a-zA-Zа-яА-ЯёЁ0-9_]+/g);
   if (!matches) return [];
   return Array.from(new Set(matches.map((t) => t.toLowerCase())));
+}
+
+export function docToAttachment(doc: any): string {
+  if (typeof doc === "string") return doc;
+  let attach = `doc${doc.owner_id}_${doc.id}`;
+  if (doc.access_key) attach += `_${doc.access_key}`;
+  return attach;
+}
+
+export function docEternalUrl(docOrAttach: any): string | null {
+  if (docOrAttach && typeof docOrAttach === "object") {
+    return `https://vk.ru/doc${docOrAttach.owner_id}_${docOrAttach.id}`;
+  }
+  const m = String(docOrAttach ?? "").match(/doc(-?\d+_\d+)/);
+  return m ? `https://vk.ru/doc${m[1]}` : null;
+}
+
+export function buildDocMessage(
+  title: string,
+  sizeBytes: number,
+  ext = "",
+  timestampSec = 0,
+  folderPath?: string,
+  docLink?: string | null,
+): string {
+  const rawExt = (
+    ext || (title.includes(".") ? (title.split(".").pop() ?? "") : "")
+  ).toLowerCase();
+  const extTag = rawExt.replace(/[^a-z0-9а-яё_]/gi, "");
+
+  let typeTag = "#файл";
+  if (VIDEO_EXTS.has(extTag)) typeTag = "#видео";
+  else if (PHOTO_EXTS.has(extTag)) typeTag = "#фото";
+
+  const tags: string[] = [typeTag];
+  if (extTag) tags.push(`#${extTag}`);
+
+  let year: string | null = null;
+  let month: string | null = null;
+  const dm = title.match(DATE_RE);
+  if (dm) {
+    year = dm[1];
+    month = dm[2];
+  } else if (timestampSec > 0) {
+    const d = new Date(timestampSec * 1000);
+    year = String(d.getFullYear());
+    month = String(d.getMonth() + 1).padStart(2, "0");
+  }
+
+  if (year && month) {
+    tags.push(`#y${year}`);
+    tags.push(`#d${year}_${month}`);
+  }
+
+  if (sizeBytes >= 100 * 1024 * 1024) {
+    tags.push("#heavy");
+  }
+
+  if (folderPath) {
+    const clean = folderPath.replace(/\/+$/, "");
+    const dirName = (clean.split("/").pop() ?? "").toLowerCase();
+    const dirTag = dirName
+      .replace(/[^a-z0-9а-яё_]+/gi, "_")
+      .replace(/^_+|_+$/g, "");
+    if (dirTag) tags.push(`#dir_${dirTag}`);
+  }
+
+  let msg = `${tags.join(" ")}\n${title} · ${formatBytes(sizeBytes)}`;
+  if (typeTag === "#видео" && docLink) {
+    msg += `\n▶️ Смотреть онлайн: ${docLink}`;
+  }
+  return msg;
+}
+
+export async function uploadFileToDocs(
+  token: string,
+  groupId: string,
+  fileUri: string,
+  title: string,
+  onProgress?: (fraction: number) => void,
+): Promise<any> {
+  const cleanGroup = groupId.trim().replace("-", "");
+  const upSrv = await vkCall<{ upload_url: string }>(
+    token,
+    "docs.getWallUploadServer",
+    { group_id: cleanGroup },
+  );
+
+  const task = LegacyFS.createUploadTask(
+    upSrv.upload_url,
+    fileUri,
+    {
+      httpMethod: "POST",
+      uploadType: LegacyFS.FileSystemUploadType.MULTIPART,
+      fieldName: "file",
+    },
+    (p) => {
+      if (onProgress && p.totalBytesExpectedToSend > 0) {
+        onProgress(Math.min(1, p.totalBytesSent / p.totalBytesExpectedToSend));
+      }
+    },
+  );
+
+  const uploadRes = await task.uploadAsync();
+  if (!uploadRes || uploadRes.status < 200 || uploadRes.status >= 300) {
+    throw new Error(
+      `Ошибка загрузки файла (HTTP ${uploadRes?.status ?? "unknown"})`,
+    );
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(uploadRes.body);
+  } catch {
+    throw new Error(`ВК вернул не JSON: ${uploadRes.body.slice(0, 160)}`);
+  }
+
+  if (!parsed?.file) {
+    throw new Error(`upload error: ${JSON.stringify(parsed).slice(0, 180)}`);
+  }
+
+  const saved = await vkCall<{ doc: any }>(token, "docs.save", {
+    file: parsed.file,
+    title,
+  });
+  return saved.doc;
+}
+
+export async function sendDocMessage(
+  token: string,
+  peerId: number,
+  attachment: string,
+  text: string,
+  retries = 3,
+): Promise<number> {
+  let lastErr: any = null;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const msgId = await vkCall<number>(token, "messages.send", {
+        peer_id: peerId,
+        random_id: Math.floor(Math.random() * 2_000_000_000) + 1,
+        message: text,
+        attachment,
+      });
+      return Number(msgId);
+    } catch (err: any) {
+      if (err instanceof FloodControlError) throw err;
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+export function docToCloudDoc(doc: any, msgId: number, text: string): CloudDoc {
+  return {
+    msg_id: msgId,
+    doc_key: `doc${doc.owner_id}_${doc.id}`,
+    owner_id: Number(doc.owner_id),
+    doc_id: Number(doc.id),
+    title: doc.title ?? `doc_${doc.id}`,
+    size: Number(doc.size ?? 0),
+    ext: String(doc.ext ?? "").toLowerCase(),
+    date: Number(doc.date ?? Math.floor(Date.now() / 1000)),
+    url: doc.url ?? "",
+    preview_url: pickPreviewUrl(doc),
+    text,
+    tags_json: JSON.stringify(parseTags(text)),
+  };
 }
 
 export async function syncCloudFromVk(

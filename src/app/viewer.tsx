@@ -1,49 +1,239 @@
-import { Directory, File } from "expo-file-system";
+import { File, Paths } from "expo-file-system";
 import { Image } from "expo-image";
-import { Stack, useLocalSearchParams, useRouter } from "expo-router";
+import * as MediaLibrary from "expo-media-library/legacy";
+import { Stack, useRouter } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from "react-native";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Animated, {
+  ReduceMotion,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { scheduleOnRN } from "react-native-worklets";
 import { loadSettings, removeCloudDocByMsgId } from "../lib/db";
+import {
+  getViewerSession,
+  removeViewerItemByMsgId,
+  ViewerItem,
+} from "../lib/viewerStore";
 import { deleteChatMessage, formatBytes } from "../lib/vk";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 
-export default function ViewerScreen() {
-  const router = useRouter();
-  const params = useLocalSearchParams<{
-    url: string;
-    title: string;
-    ext: string;
-    size: string;
-    msgId?: string;
-    text?: string;
-  }>();
+function ZoomableImage({
+  uri,
+  width,
+  height,
+  isZoomed,
+  onZoomChange,
+}: {
+  uri: string;
+  width: number;
+  height: number;
+  isZoomed: boolean;
+  onZoomChange: (zoomed: boolean) => void;
+}) {
+  const scale = useSharedValue(1);
+  const savedScale = useSharedValue(1);
+  const tx = useSharedValue(0);
+  const ty = useSharedValue(0);
+  const savedTx = useSharedValue(0);
+  const savedTy = useSharedValue(0);
 
-  const isVideo = VIDEO_EXTS.has((params.ext ?? "").toLowerCase());
-  const [downloading, setDownloading] = useState(false);
+  const clampPan = (val: number, maxVal: number) => {
+    "worklet";
+    return Math.max(-maxVal, Math.min(maxVal, val));
+  };
 
-  const player = useVideoPlayer(isVideo ? params.url : null, (p) => {
+  const doubleTap = useMemo(
+    () =>
+      Gesture.Tap()
+        .numberOfTaps(2)
+        .onEnd(() => {
+          const timingCfg = {
+            duration: 180,
+            reduceMotion: ReduceMotion.Never,
+          };
+          if (scale.value > 1.05) {
+            scale.value = withTiming(1, timingCfg);
+            savedScale.value = 1;
+            tx.value = withTiming(0, timingCfg);
+            ty.value = withTiming(0, timingCfg);
+            savedTx.value = 0;
+            savedTy.value = 0;
+            scheduleOnRN(onZoomChange, false);
+          } else {
+            scale.value = withTiming(2.5, timingCfg);
+            savedScale.value = 2.5;
+            scheduleOnRN(onZoomChange, true);
+          }
+        }),
+    [onZoomChange, savedScale, savedTx, savedTy, scale, tx, ty],
+  );
+
+  const pinch = useMemo(
+    () =>
+      Gesture.Pinch()
+        .onUpdate((e) => {
+          scale.value = Math.max(1, Math.min(5, savedScale.value * e.scale));
+        })
+        .onEnd(() => {
+          const timingCfg = {
+            duration: 150,
+            reduceMotion: ReduceMotion.Never,
+          };
+          if (scale.value <= 1.05) {
+            scale.value = withTiming(1, timingCfg);
+            savedScale.value = 1;
+            tx.value = withTiming(0, timingCfg);
+            ty.value = withTiming(0, timingCfg);
+            savedTx.value = 0;
+            savedTy.value = 0;
+            scheduleOnRN(onZoomChange, false);
+          } else {
+            savedScale.value = scale.value;
+            scheduleOnRN(onZoomChange, true);
+          }
+        }),
+    [onZoomChange, savedScale, savedTx, savedTy, scale, tx, ty],
+  );
+
+  const pan = useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(isZoomed)
+        .onUpdate((e) => {
+          const maxX = Math.max(0, ((scale.value - 1) * width) / 2);
+          const maxY = Math.max(0, ((scale.value - 1) * height) / 2);
+          tx.value = clampPan(savedTx.value + e.translationX, maxX);
+          ty.value = clampPan(savedTy.value + e.translationY, maxY);
+        })
+        .onEnd(() => {
+          savedTx.value = tx.value;
+          savedTy.value = ty.value;
+        }),
+    [height, isZoomed, savedTx, savedTy, scale, tx, ty, width],
+  );
+
+  const composed = useMemo(
+    () => Gesture.Simultaneous(doubleTap, pinch, pan),
+    [doubleTap, pan, pinch],
+  );
+
+  const animStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: tx.value },
+      { translateY: ty.value },
+      { scale: scale.value },
+    ],
+  }));
+
+  return (
+    <GestureDetector gesture={composed}>
+      <Animated.View style={[{ width, height }, styles.center, animStyle]}>
+        <Image source={{ uri }} style={styles.media} contentFit="contain" />
+      </Animated.View>
+    </GestureDetector>
+  );
+}
+
+function VideoSlide({
+  uri,
+  width,
+  height,
+  isActive,
+}: {
+  uri: string;
+  width: number;
+  height: number;
+  isActive: boolean;
+}) {
+  const player = useVideoPlayer(uri, (p) => {
     p.loop = false;
-    p.play();
   });
 
+  useEffect(() => {
+    if (isActive) {
+      player.play();
+    } else {
+      player.pause();
+    }
+  }, [isActive, player]);
+
+  return (
+    <View style={{ width, height }}>
+      <VideoView
+        player={player}
+        style={styles.media}
+        nativeControls
+        contentFit="contain"
+      />
+    </View>
+  );
+}
+
+export default function ViewerScreen() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  const stageHeight = Math.max(260, height - 165 - insets.bottom);
+
+  const session = useMemo(() => getViewerSession(), []);
+  const [items, setItems] = useState<ViewerItem[]>(session.items);
+  const [activeIndex, setActiveIndex] = useState(session.initialIndex);
+  const [isZoomed, setIsZoomed] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+
+  const current = items[activeIndex];
+
+  const handleZoomChange = useCallback((zoomed: boolean) => {
+    setIsZoomed(zoomed);
+  }, []);
+
   const handleDownload = async () => {
+    if (!current) return;
     setDownloading(true);
     try {
-      const dlDir = new Directory("file:///storage/emulated/0/Download");
-      const outDir = new Directory(dlDir, "vkCloud");
-      if (!outDir.exists) outDir.create();
-      const target = new File(outDir, params.title || "file");
-      await File.downloadFileAsync(params.url, target, { idempotent: true });
-      Alert.alert("Скачано", `Сохранено в Download/vkCloud/${params.title}`);
+      const perm = await MediaLibrary.getPermissionsAsync(true);
+      if (!perm.granted) {
+        const req = await MediaLibrary.requestPermissionsAsync(true);
+        if (!req.granted) {
+          Alert.alert("Нет доступа", "Разреши сохранение в галерею.");
+          return;
+        }
+      }
+
+      const safeName = (
+        current.title || `file.${current.ext || "bin"}`
+      ).replace(/[\\/:*?"<>|]/g, "_");
+      const tmp = new File(Paths.cache, safeName);
+      await File.downloadFileAsync(current.url, tmp, { idempotent: true });
+
+      const asset = await MediaLibrary.createAssetAsync(tmp.uri);
+      const album = await MediaLibrary.getAlbumAsync("vkCloud");
+      if (album) {
+        await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
+      } else {
+        await MediaLibrary.createAlbumAsync("vkCloud", asset, false);
+      }
+      try {
+        if (tmp.exists) tmp.delete();
+      } catch {}
+
+      Alert.alert("Скачано", `Сохранено в Pictures/vkCloud/${safeName}`);
     } catch (e: any) {
       Alert.alert("Ошибка скачивания", e?.message ?? String(e));
     } finally {
@@ -52,7 +242,8 @@ export default function ViewerScreen() {
   };
 
   const handleDeleteFromChat = async () => {
-    if (!params.msgId) return;
+    if (!current?.msgId) return;
+    const msgId = current.msgId;
     Alert.alert("Удалить из облака?", "Сообщение будет удалено из чата ВК.", [
       { text: "Отмена", style: "cancel" },
       {
@@ -61,10 +252,17 @@ export default function ViewerScreen() {
         onPress: async () => {
           try {
             const s = await loadSettings();
-            const msgId = Number(params.msgId);
             await deleteChatMessage(s.vkToken, msgId);
             await removeCloudDocByMsgId(msgId);
-            router.back();
+            removeViewerItemByMsgId(msgId);
+
+            const next = items.filter((i) => i.msgId !== msgId);
+            if (!next.length) {
+              router.back();
+              return;
+            }
+            setItems(next);
+            setActiveIndex((idx) => Math.min(idx, next.length - 1));
           } catch (e: any) {
             Alert.alert("Ошибка", e?.message ?? String(e));
           }
@@ -73,49 +271,93 @@ export default function ViewerScreen() {
     ]);
   };
 
+  if (!current) {
+    return (
+      <View style={[styles.root, styles.center]}>
+        <Text style={styles.meta}>Нет файла для просмотра</Text>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.root}>
-      <Stack.Screen options={{ title: params.title || "Просмотр" }} />
+      <Stack.Screen
+        options={{
+          title: `${activeIndex + 1} / ${items.length} · ${current.title}`,
+        }}
+      />
 
-      <View style={styles.stage}>
-        {isVideo ? (
-          <VideoView
-            player={player}
-            style={styles.media}
-            nativeControls
-            contentFit="contain"
-          />
-        ) : (
-          <Image
-            source={{ uri: params.url }}
-            style={styles.media}
-            contentFit="contain"
-          />
-        )}
-      </View>
+      <FlatList
+        data={items}
+        horizontal
+        pagingEnabled
+        scrollEnabled={!isZoomed}
+        showsHorizontalScrollIndicator={false}
+        initialScrollIndex={session.initialIndex}
+        initialNumToRender={1}
+        maxToRenderPerBatch={2}
+        windowSize={3}
+        keyExtractor={(item, idx) => `${item.msgId ?? item.url}_${idx}`}
+        getItemLayout={(_, index) => ({
+          length: width,
+          offset: width * index,
+          index,
+        })}
+        onMomentumScrollEnd={(e) => {
+          const idx = Math.round(e.nativeEvent.contentOffset.x / width);
+          if (idx >= 0 && idx < items.length) {
+            setIsZoomed(false);
+            setActiveIndex(idx);
+          }
+        }}
+        renderItem={({ item, index }) => {
+          const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
+          return isVideo ? (
+            <VideoSlide
+              uri={item.url}
+              width={width}
+              height={stageHeight}
+              isActive={index === activeIndex}
+            />
+          ) : (
+            <ZoomableImage
+              uri={item.url}
+              width={width}
+              height={stageHeight}
+              isZoomed={isZoomed && index === activeIndex}
+              onZoomChange={handleZoomChange}
+            />
+          );
+        }}
+      />
 
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: 12 + insets.bottom }]}>
         <Text style={styles.meta} numberOfLines={2}>
-          {params.title} · {formatBytes(Number(params.size ?? 0))}
+          {current.title} · {formatBytes(current.size)}
         </Text>
-        <View style={styles.actions}>
-          <Pressable
-            style={styles.btn}
-            onPress={handleDownload}
-            disabled={downloading}
-          >
-            {downloading ? (
-              <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <Text style={styles.btnTxt}>Скачать в Download</Text>
-            )}
-          </Pressable>
-          {params.msgId ? (
-            <Pressable style={styles.btnDanger} onPress={handleDeleteFromChat}>
-              <Text style={styles.btnTxt}>Удалить из чата</Text>
+        {!current.isLocal ? (
+          <View style={styles.actions}>
+            <Pressable
+              style={styles.btn}
+              onPress={handleDownload}
+              disabled={downloading}
+            >
+              {downloading ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <Text style={styles.btnTxt}>Скачать в Pictures/vkCloud</Text>
+              )}
             </Pressable>
-          ) : null}
-        </View>
+            {current.msgId ? (
+              <Pressable
+                style={styles.btnDanger}
+                onPress={handleDeleteFromChat}
+              >
+                <Text style={styles.btnTxt}>Удалить из чата</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
       </View>
     </View>
   );
@@ -123,11 +365,12 @@ export default function ViewerScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#000" },
-  stage: { flex: 1, justifyContent: "center", alignItems: "center" },
+  center: { justifyContent: "center", alignItems: "center" },
   media: { width: "100%", height: "100%" },
   footer: {
     backgroundColor: "#12161e",
-    padding: 12,
+    paddingHorizontal: 12,
+    paddingTop: 12,
     gap: 8,
     borderTopWidth: 1,
     borderTopColor: "#232a36",

@@ -90,7 +90,6 @@ export default function SettingsScreen() {
 
   const openAllFilesPermission = async () => {
     try {
-      await MediaLibrary.requestPermissionsAsync();
       if (Number(Platform.Version) < 30) {
         await PermissionsAndroid.requestMultiple([
           PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
@@ -98,6 +97,7 @@ export default function SettingsScreen() {
         ]);
         return;
       }
+      await MediaLibrary.requestPermissionsAsync();
       try {
         await IntentLauncher.startActivityAsync(
           IntentLauncher.ActivityAction.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -149,7 +149,7 @@ export default function SettingsScreen() {
         value={groupId}
         onChangeText={setGroupId}
         keyboardType="numeric"
-        placeholder="243163050"
+        placeholder="123456789"
         placeholderTextColor="#6b7688"
       />
 

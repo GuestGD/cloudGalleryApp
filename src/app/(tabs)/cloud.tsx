@@ -20,6 +20,7 @@ import {
   loadSettings,
   replaceCloudDocs,
 } from "../../lib/db";
+import { setViewerSession } from "../../lib/viewerStore";
 import { formatBytes, syncCloudFromVk } from "../../lib/vk";
 
 type SortMode = "newest" | "size" | "name";
@@ -127,6 +128,21 @@ export default function CloudScreen() {
     );
   };
 
+  const openViewer = (index: number) => {
+    setViewerSession(
+      filtered.map((d) => ({
+        url: d.url,
+        title: d.title,
+        ext: d.ext,
+        size: d.size,
+        msgId: d.msg_id,
+        text: d.text,
+      })),
+      index,
+    );
+    router.push("/viewer");
+  };
+
   return (
     <View style={styles.root}>
       <View style={styles.topBar}>
@@ -195,24 +211,12 @@ export default function CloudScreen() {
         data={filtered}
         numColumns={3}
         keyExtractor={(item) => item.doc_key}
-        renderItem={({ item }) => {
+        renderItem={({ item, index }) => {
           const isVideo = VIDEO_EXTS.has(item.ext);
           return (
             <Pressable
               style={{ width: itemSize, height: itemSize, padding: 1.5 }}
-              onPress={() =>
-                router.push({
-                  pathname: "/viewer",
-                  params: {
-                    url: item.url,
-                    title: item.title,
-                    ext: item.ext,
-                    size: String(item.size),
-                    msgId: String(item.msg_id),
-                    text: item.text,
-                  },
-                })
-              }
+              onPress={() => openViewer(index)}
             >
               <View style={styles.tile}>
                 {item.preview_url ? (
@@ -247,7 +251,7 @@ export default function CloudScreen() {
         ListEmptyComponent={
           <Text style={styles.empty}>
             Пусто. Нажми кнопку обновления справа вверху, чтобы загрузить индекс
-            из чата ВК.
+            из чата.
           </Text>
         }
       />
