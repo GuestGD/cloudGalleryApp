@@ -117,3 +117,61 @@ export async function downloadDocToVkCloud(
 
   return "downloaded";
 }
+
+export async function deleteFromVkCloud(
+  items: { title: string; ext?: string }[],
+): Promise<{ deleted: number; failed: number }> {
+  const targetNames = new Set(
+    items.map((i) => getSafeDownloadName(i.title, i.ext).toLowerCase()),
+  );
+
+  try {
+    const album = await MediaLibrary.getAlbumAsync("vkCloud");
+    if (album) {
+      const assetsToDelete: MediaLibrary.Asset[] = [];
+      let after: string | undefined;
+      while (true) {
+        const page = await MediaLibrary.getAssetsAsync({
+          album,
+          first: 500,
+          after,
+          mediaType: ["photo", "video"],
+        });
+        for (const a of page.assets) {
+          if (targetNames.has(a.filename.toLowerCase())) {
+            assetsToDelete.push(a);
+          }
+        }
+        if (!page.hasNextPage) break;
+        after = page.endCursor;
+      }
+      if (assetsToDelete.length > 0) {
+        await MediaLibrary.deleteAssetsAsync(assetsToDelete);
+      }
+    }
+  } catch {}
+
+  try {
+    const dir = new Directory(VK_CLOUD_DIR);
+    if (dir.exists) {
+      for (const entry of dir.list()) {
+        if (
+          entry instanceof File &&
+          targetNames.has(entry.name.toLowerCase())
+        ) {
+          try {
+            entry.delete();
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+
+  let deleted = 0;
+  let failed = 0;
+  for (const item of items) {
+    if (isFileInVkCloud(item.title, item.ext)) failed++;
+    else deleted++;
+  }
+  return { deleted, failed };
+}

@@ -24,6 +24,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { scheduleOnRN } from "react-native-worklets";
 import { loadSettings, removeCloudDocByMsgId } from "../lib/db";
 import {
+  deleteFromVkCloud,
   downloadDocToVkCloud,
   ensureDownloadPermission,
   isFileInVkCloud,
@@ -193,13 +194,14 @@ export default function ViewerScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  const stageHeight = Math.max(260, height - 165 - insets.bottom);
+  const stageHeight = Math.max(240, height - 185 - insets.bottom);
 
   const session = useMemo(() => getViewerSession(), []);
   const [items, setItems] = useState<ViewerItem[]>(session.items);
   const [activeIndex, setActiveIndex] = useState(session.initialIndex);
   const [isZoomed, setIsZoomed] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [deletingLocal, setDeletingLocal] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
   const [isDownloaded, setIsDownloaded] = useState(false);
 
@@ -240,6 +242,24 @@ export default function ViewerScreen() {
     } finally {
       setDownloading(false);
       setDownloadPct(0);
+    }
+  };
+
+  const handleDeleteFromDevice = async () => {
+    if (!current || deletingLocal) return;
+    setDeletingLocal(true);
+    try {
+      const res = await deleteFromVkCloud([
+        { title: current.title, ext: current.ext },
+      ]);
+      setIsDownloaded(isFileInVkCloud(current.title, current.ext));
+      if (res.failed > 0) {
+        Alert.alert("Ошибка", "Не удалось удалить файл с устройства.");
+      }
+    } catch (e: any) {
+      Alert.alert("Ошибка", e?.message ?? String(e));
+    } finally {
+      setDeletingLocal(false);
     }
   };
 
@@ -337,29 +357,50 @@ export default function ViewerScreen() {
         <Text style={styles.meta} numberOfLines={2}>
           {current.title} · {formatBytes(current.size)}
         </Text>
+        {!current.isLocal && isDownloaded ? (
+          <View style={styles.savedRow}>
+            <Ionicons name="checkmark-circle" size={15} color="#4cd97b" />
+            <Text style={styles.savedTxt}>Скачано в Pictures/vkCloud</Text>
+          </View>
+        ) : null}
         {!current.isLocal ? (
           <View style={styles.actions}>
-            <Pressable
-              style={[styles.btn, isDownloaded && styles.btnDone]}
-              onPress={handleDownload}
-              disabled={downloading || isDownloaded}
-            >
-              {downloading ? (
-                <View style={styles.btnContent}>
+            {isDownloaded ? (
+              <Pressable
+                style={[
+                  styles.btnDeleteLocal,
+                  deletingLocal && { opacity: 0.6 },
+                ]}
+                onPress={handleDeleteFromDevice}
+                disabled={deletingLocal}
+              >
+                {deletingLocal ? (
                   <ActivityIndicator size="small" color="#fff" />
-                  <Text style={styles.btnTxt}>
-                    {downloadPct > 0 ? `${downloadPct}%` : "Скачиваю..."}
-                  </Text>
-                </View>
-              ) : isDownloaded ? (
-                <View style={styles.btnContent}>
-                  <Ionicons name="checkmark-circle" size={16} color="#fff" />
-                  <Text style={styles.btnTxt}>Скачано в Pictures/vkCloud</Text>
-                </View>
-              ) : (
-                <Text style={styles.btnTxt}>Скачать в Pictures/vkCloud</Text>
-              )}
-            </Pressable>
+                ) : (
+                  <View style={styles.btnContent}>
+                    <Ionicons name="trash-outline" size={16} color="#fff" />
+                    <Text style={styles.btnTxt}>Удалить с устройства</Text>
+                  </View>
+                )}
+              </Pressable>
+            ) : (
+              <Pressable
+                style={[styles.btn, downloading && { opacity: 0.7 }]}
+                onPress={handleDownload}
+                disabled={downloading}
+              >
+                {downloading ? (
+                  <View style={styles.btnContent}>
+                    <ActivityIndicator size="small" color="#fff" />
+                    <Text style={styles.btnTxt}>
+                      {downloadPct > 0 ? `${downloadPct}%` : "Скачиваю..."}
+                    </Text>
+                  </View>
+                ) : (
+                  <Text style={styles.btnTxt}>Скачать в Pictures/vkCloud</Text>
+                )}
+              </Pressable>
+            )}
             {current.msgId ? (
               <Pressable
                 style={styles.btnDanger}
@@ -382,12 +423,22 @@ const styles = StyleSheet.create({
   footer: {
     backgroundColor: "#12161e",
     paddingHorizontal: 12,
-    paddingTop: 12,
+    paddingTop: 10,
     gap: 8,
     borderTopWidth: 1,
     borderTopColor: "#232a36",
   },
   meta: { color: "#d5dde6", fontSize: 13 },
+  savedRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  savedTxt: {
+    color: "#4cd97b",
+    fontSize: 12,
+    fontWeight: "600",
+  },
   actions: { flexDirection: "row", gap: 8 },
   btn: {
     flex: 1,
@@ -397,8 +448,13 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  btnDone: {
-    backgroundColor: "#1f8f4e",
+  btnDeleteLocal: {
+    flex: 1,
+    backgroundColor: "#c94040",
+    padding: 12,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
   },
   btnContent: {
     flexDirection: "row",
@@ -406,7 +462,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   btnDanger: {
-    backgroundColor: "#b83535",
+    backgroundColor: "#7a2424",
     paddingHorizontal: 14,
     paddingVertical: 12,
     borderRadius: 8,

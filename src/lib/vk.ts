@@ -79,10 +79,13 @@ export function pickPreviewUrl(doc: any): string {
   const sizes: any[] = doc?.preview?.photo?.sizes ?? [];
   if (!sizes.length) return "";
   const preferred =
+    sizes.find((s) => s.type === "q") ??
     sizes.find((s) => s.type === "x") ??
+    sizes.find((s) => s.type === "p") ??
     sizes.find((s) => s.type === "m") ??
     sizes[sizes.length - 1];
-  return preferred?.src ?? "";
+  const raw = String(preferred?.src ?? preferred?.url ?? "");
+  return raw.startsWith("http://") ? raw.replace("http://", "https://") : raw;
 }
 
 export function parseTags(text: string): string[] {
