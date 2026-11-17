@@ -1,0 +1,148 @@
+import * as SQLite from "expo-sqlite";
+
+export interface AppSettings {
+  vkToken: string;
+  groupId: string;
+  peerId: string;
+  uploadedDir: string;
+  moveAfterUpload: boolean;
+}
+
+export interface CloudDoc {
+  msg_id: number;
+  doc_key: string;
+  owner_id: number;
+  doc_id: number;
+  title: string;
+  size: number;
+  ext: string;
+  date: number;
+  url: string;
+  preview_url: string;
+  text: string;
+  tags_json: string;
+}
+
+const DEFAULT_SETTINGS: AppSettings = {
+  vkToken: "",
+  groupId: "",
+  peerId: "",
+  uploadedDir: "/storage/emulated/0/Pictures/vkUploaded",
+  moveAfterUpload: true,
+};
+
+let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+
+export async function getDb(): Promise<SQLite.SQLiteDatabase> {
+  if (!dbPromise) {
+    dbPromise = SQLite.openDatabaseAsync("vkcloud.db");
+  }
+  return dbPromise;
+}
+
+export async function initDb(): Promise<void> {
+  const db = await getDb();
+  await db.execAsync(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY NOT NULL,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS cloud_docs (
+      msg_id INTEGER NOT NULL,
+      doc_key TEXT PRIMARY KEY NOT NULL,
+      owner_id INTEGER NOT NULL,
+      doc_id INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      ext TEXT NOT NULL,
+      date INTEGER NOT NULL,
+      url TEXT NOT NULL,
+      preview_url TEXT NOT NULL,
+      text TEXT NOT NULL,
+      tags_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_cloud_date ON cloud_docs(date DESC);
+    CREATE INDEX IF NOT EXISTS idx_cloud_match ON cloud_docs(title, size);
+    CREATE TABLE IF NOT EXISTS pending_chat (
+      pkey TEXT PRIMARY KEY NOT NULL,
+      attach TEXT NOT NULL,
+      title TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      folder TEXT NOT NULL
+    );
+  `);
+}
+
+export async function loadSettings(): Promise<AppSettings> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ key: string; value: string }>(
+    "SELECT key, value FROM settings",
+  );
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    vkToken: map.get("vkToken") ?? DEFAULT_SETTINGS.vkToken,
+    groupId: map.get("groupId") ?? DEFAULT_SETTINGS.groupId,
+    peerId: map.get("peerId") ?? DEFAULT_SETTINGS.peerId,
+    uploadedDir: map.get("uploadedDir") ?? DEFAULT_SETTINGS.uploadedDir,
+    moveAfterUpload: (map.get("moveAfterUpload") ?? "1") === "1",
+  };
+}
+
+export async function saveSettings(s: AppSettings): Promise<void> {
+  const db = await getDb();
+  const pairs: [string, string][] = [
+    ["vkToken", s.vkToken.trim()],
+    ["groupId", s.groupId.trim().replace("-", "")],
+    ["peerId", s.peerId.trim()],
+    ["uploadedDir", s.uploadedDir.trim() || DEFAULT_SETTINGS.uploadedDir],
+    ["moveAfterUpload", s.moveAfterUpload ? "1" : "0"],
+  ];
+  await db.withTransactionAsync(async () => {
+    for (const [key, value] of pairs) {
+      await db.runAsync(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+        key,
+        value,
+      );
+    }
+  });
+}
+
+export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync("DELETE FROM cloud_docs");
+    for (const d of docs) {
+      await db.runAsync(
+        `INSERT OR REPLACE INTO cloud_docs
+         (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        d.msg_id,
+        d.doc_key,
+        d.owner_id,
+        d.doc_id,
+        d.title,
+        d.size,
+        d.ext,
+        d.date,
+        d.url,
+        d.preview_url,
+        d.text,
+        d.tags_json,
+      );
+    }
+  });
+}
+
+export async function getCloudDocs(): Promise<CloudDoc[]> {
+  const db = await getDb();
+  return db.getAllAsync<CloudDoc>(
+    "SELECT * FROM cloud_docs ORDER BY msg_id DESC",
+  );
+}
+
+export async function removeCloudDocByMsgId(msgId: number): Promise<void> {
+  const db = await getDb();
+  await db.runAsync("DELETE FROM cloud_docs WHERE msg_id = ?", msgId);
+}
