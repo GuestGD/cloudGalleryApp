@@ -1,4 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
+import { File } from "expo-file-system";
 import { Image } from "expo-image";
 import { Stack, useRouter } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
@@ -7,6 +8,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Modal,
   Pressable,
   StyleSheet,
   Text,
@@ -28,6 +30,7 @@ import {
   downloadDocToVkCloud,
   ensureDownloadPermission,
   isFileInVkCloud,
+  VK_CLOUD_DIR,
 } from "../lib/downloads";
 import {
   clearViewerSession,
@@ -207,6 +210,12 @@ export default function ViewerScreen() {
   const [deletingLocal, setDeletingLocal] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
   const [isDownloaded, setIsDownloaded] = useState(false);
+  const [showInfo, setShowInfo] = useState(false);
+  const [mediaInfo, setMediaInfo] = useState<{
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const current = items[activeIndex];
 
@@ -217,6 +226,25 @@ export default function ViewerScreen() {
     }
     setIsDownloaded(isFileInVkCloud(current.title, current.ext));
   }, [current]);
+
+  useEffect(() => {
+    if (!current || !showInfo) return;
+    const isImage = !VIDEO_EXTS.has((current.ext ?? "").toLowerCase());
+    if (!isImage) return;
+    const url = current.url;
+    let cancelled = false;
+    Image.loadAsync(url)
+      .then((ref) => {
+        if (cancelled) return;
+        setMediaInfo({ url, width: ref.width, height: ref.height });
+      })
+      .catch(() => {
+        if (!cancelled) setMediaInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [current, showInfo]);
 
   useEffect(() => {
     return () => {
@@ -272,6 +300,50 @@ export default function ViewerScreen() {
     }
   };
 
+  const handleDeleteLocal = async () => {
+    if (!current || deletingLocal) return;
+    setDeletingLocal(true);
+    try {
+      const confirmed = await new Promise<boolean>((resolve) => {
+        Alert.alert(
+          "Удалить с устройства?",
+          "Файл будет удалён из памяти телефона.",
+          [
+            { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
+            { text: "Удалить", style: "destructive", onPress: () => resolve(true) },
+          ],
+        );
+      });
+      if (!confirmed) return;
+
+      const isVkCloud = current.url.startsWith(VK_CLOUD_DIR);
+      if (isVkCloud) {
+        const res = await deleteFromVkCloud([
+          { title: current.title, ext: current.ext },
+        ]);
+        if (res.failed > 0) {
+          throw new Error("Не удалось удалить файл.");
+        }
+      } else {
+        const file = new File(current.url);
+        if (file.exists) file.delete();
+      }
+
+      const next = items.filter((_, idx) => idx !== activeIndex);
+      if (!next.length) {
+        router.back();
+        return;
+      }
+      setIsZoomed(false);
+      setItems(next);
+      setActiveIndex((prev) => Math.min(prev, next.length - 1));
+    } catch (e: any) {
+      Alert.alert("Ошибка", e?.message ?? String(e));
+    } finally {
+      setDeletingLocal(false);
+    }
+  };
+
   const handleDeleteFromChat = async () => {
     if (!current?.msgId) return;
     const msgId = current.msgId;
@@ -311,12 +383,29 @@ export default function ViewerScreen() {
     );
   }
 
+  const isVideoFile = VIDEO_EXTS.has((current.ext ?? "").toLowerCase());
+  const mediaDimensions =
+    mediaInfo && mediaInfo.url === current.url ? mediaInfo : null;
+
   return (
     <View style={styles.root}>
       <Stack.Screen
-        options={{
+        options={() => ({
           title: `${activeIndex + 1} / ${items.length} · ${current.title}`,
-        }}
+          headerRight: () => (
+            <Pressable
+              style={styles.infoBtn}
+              onPress={() => setShowInfo(true)}
+              hitSlop={8}
+            >
+              <Ionicons
+                name="information-circle-outline"
+                size={24}
+                color="#f0f4f8"
+              />
+            </Pressable>
+          ),
+        })}
       />
 
       <FlatList
@@ -373,13 +462,29 @@ export default function ViewerScreen() {
             <Text style={styles.savedTxt}>Скачано в Pictures/vkCloud</Text>
           </View>
         ) : null}
-        {!current.isLocal ? (
+        {current.isLocal ? (
+          <Pressable
+            style={[styles.btnDeleteLocal, deletingLocal && styles.btnDisabled]}
+            onPress={handleDeleteLocal}
+            disabled={deletingLocal}
+          >
+            {deletingLocal ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <>
+                <Ionicons name="trash-outline" size={16} color="#fff" />
+                <Text style={styles.btnTxt}>Удалить с устройства</Text>
+              </>
+            )}
+          </Pressable>
+        ) : (
           <View style={styles.actions}>
             {isDownloaded ? (
               <Pressable
                 style={[
                   styles.btnDeleteLocal,
-                  deletingLocal && { opacity: 0.6 },
+                  styles.btnGrow,
+                  deletingLocal && styles.btnDisabled,
                 ]}
                 onPress={handleDeleteFromDevice}
                 disabled={deletingLocal}
@@ -387,10 +492,10 @@ export default function ViewerScreen() {
                 {deletingLocal ? (
                   <ActivityIndicator size="small" color="#fff" />
                 ) : (
-                  <View style={styles.btnContent}>
+                  <>
                     <Ionicons name="trash-outline" size={16} color="#fff" />
                     <Text style={styles.btnTxt}>Удалить с устройства</Text>
-                  </View>
+                  </>
                 )}
               </Pressable>
             ) : (
@@ -420,8 +525,88 @@ export default function ViewerScreen() {
               </Pressable>
             ) : null}
           </View>
-        ) : null}
+        )}
       </View>
+
+      <Modal
+        visible={showInfo}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowInfo(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setShowInfo(false)}
+          />
+          <Pressable
+            style={styles.modalContainer}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Свойства файла</Text>
+              <Pressable
+                style={styles.modalCloseBtn}
+                onPress={() => setShowInfo(false)}
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={20} color="#a5b1c2" />
+              </Pressable>
+            </View>
+            <View style={styles.modalDivider} />
+
+            <View style={styles.modalRow}>
+              <Text style={styles.modalLabel}>Имя</Text>
+              <Text style={styles.modalValue} numberOfLines={3}>
+                {current.title}
+              </Text>
+            </View>
+
+            {!isVideoFile && mediaDimensions ? (
+              <View style={styles.modalRow}>
+                <Text style={styles.modalLabel}>Разрешение</Text>
+                <Text style={styles.modalValue}>
+                  {mediaDimensions.width} × {mediaDimensions.height}
+                </Text>
+              </View>
+            ) : null}
+
+            <View style={styles.modalRow}>
+              <Text style={styles.modalLabel}>Размер</Text>
+              <Text style={styles.modalValue}>
+                {formatBytes(current.size)} ({current.size} байт)
+              </Text>
+            </View>
+
+            <View style={styles.modalRow}>
+              <Text style={styles.modalLabel}>Тип</Text>
+              <Text style={styles.modalValue}>
+                {isVideoFile ? "Видео" : "Изображение"}
+                {current.ext ? ` · ${current.ext.toUpperCase()}` : ""}
+              </Text>
+            </View>
+
+            <View style={styles.modalRow}>
+              <Text style={styles.modalLabel}>Статус</Text>
+              <Text style={styles.modalValue}>
+                {current.msgId
+                  ? "Загружено в облако"
+                  : isDownloaded
+                    ? "Скачано из облака"
+                    : "Локальный файл"}
+              </Text>
+            </View>
+
+            <View style={[styles.modalRow, styles.modalRowLast]}>
+              <Text style={styles.modalLabel}>Путь</Text>
+              <Text style={styles.modalValue} numberOfLines={4}>
+                {current.filePath || current.url}
+              </Text>
+            </View>
+          </Pressable>
+        </View>
+      </Modal>
+
     </View>
   );
 }
@@ -459,13 +644,18 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   btnDeleteLocal: {
-    flex: 1,
-    backgroundColor: "#c94040",
-    padding: 12,
-    borderRadius: 8,
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#c94040",
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    borderRadius: 8,
+    minHeight: 44,
   },
+  btnGrow: { flex: 1 },
+  btnDisabled: { opacity: 0.6 },
   btnContent: {
     flexDirection: "row",
     alignItems: "center",
@@ -480,4 +670,52 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   btnTxt: { color: "#fff", fontWeight: "600", fontSize: 13 },
+  infoBtn: { marginRight: 8, padding: 4 },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0, 0, 0, 0.72)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 24,
+  },
+  modalContainer: {
+    backgroundColor: "#161c26",
+    borderRadius: 12,
+    paddingTop: 14,
+    paddingHorizontal: 16,
+    paddingBottom: 16,
+    maxWidth: 360,
+    width: "100%",
+    borderWidth: 1,
+    borderColor: "#232a36",
+    elevation: 12,
+  },
+  modalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  modalCloseBtn: { padding: 4 },
+  modalDivider: {
+    height: 1,
+    backgroundColor: "#232a36",
+    marginTop: 10,
+    marginBottom: 12,
+  },
+  modalTitle: {
+    color: "#f0f4f8",
+    fontSize: 16,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+  modalRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 12,
+    marginBottom: 10,
+  },
+  modalRowLast: { marginBottom: 0 },
+  modalLabel: { color: "#8b97a8", fontSize: 13, flexShrink: 0 },
+  modalValue: { color: "#f0f4f8", fontSize: 13, flex: 1, textAlign: "right" },
 });

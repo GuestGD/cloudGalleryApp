@@ -41,6 +41,7 @@ import {
   sendDocMessage,
   uploadFileToDocs,
 } from "../../lib/vk";
+import { deleteFromVkCloud, VK_CLOUD_DIR } from "../../lib/downloads";
 
 const ROOT_PATH = "/storage/emulated/0";
 const PHOTO_EXTS = new Set([
@@ -431,6 +432,7 @@ export default function DeviceTabScreen() {
         ext: m.ext,
         size: m.size,
         isLocal: true,
+        filePath: m.path,
       })),
       index,
     );
@@ -607,12 +609,65 @@ export default function DeviceTabScreen() {
     }
   };
 
+  const handleBatchDeleteLocal = async () => {
+    if (toDeleteLocal.length === 0) return;
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Alert.alert(
+        "Удалить с устройства?",
+        "Выбранные файлы будут удалены из памяти телефона. Файлы в облаке сохранятся.",
+        [
+          { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
+          { text: "Удалить", style: "destructive", onPress: () => resolve(true) },
+        ],
+      );
+    });
+    if (!confirmed) return;
+
+    let deleted = 0;
+    let failed = 0;
+    for (const item of toDeleteLocal) {
+      try {
+        if (item.uri.startsWith(VK_CLOUD_DIR)) {
+          const res = await deleteFromVkCloud([
+            { title: item.name, ext: item.ext },
+          ]);
+          deleted += res.deleted;
+          failed += res.failed;
+        } else {
+          const file = new File(item.uri);
+          if (file.exists) file.delete();
+          deleted++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    scanCacheRef.current.delete(currentPath);
+    await readFolder(currentPath, true);
+    await loadCloudMatches();
+    setSelectMode(false);
+    setSelected(new Set());
+    Alert.alert(
+      "Готово",
+      `Удалено с устройства: ${deleted}${failed ? `, ошибок: ${failed}` : ""}`,
+    );
+  };
+
   const selectedBytes = useMemo(
     () =>
       sortedMedia
         .filter((m) => selected.has(m.uri))
         .reduce((acc, m) => acc + m.size, 0),
     [sortedMedia, selected],
+  );
+
+  const selectedMedia = sortedMedia.filter((m) => selected.has(m.uri));
+  const toUpload = selectedMedia.filter(
+    (m) => !cloudMatches.has(`${m.name}|${m.size}`),
+  );
+  const toDeleteLocal = selectedMedia.filter((m) =>
+    cloudMatches.has(`${m.name}|${m.size}`),
   );
 
   const relPath =
@@ -693,6 +748,11 @@ export default function DeviceTabScreen() {
       <FlashList
         data={sortedMedia}
         numColumns={3}
+        contentContainerStyle={
+          selectMode && selected.size > 0
+            ? styles.listContentSelecting
+            : styles.listContent
+        }
         keyExtractor={(item) => item.uri}
         extraData={{ selectMode, selected, cloudMatches }}
         ListHeaderComponent={
@@ -782,11 +842,9 @@ export default function DeviceTabScreen() {
 
       {selectMode && selected.size > 0 ? (
         <View style={styles.bottomBar}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.bottomTitle}>
-              Выбрано: {selected.size} · {formatBytes(selectedBytes)}
-            </Text>
-          </View>
+          <Text style={styles.bottomTitle} numberOfLines={1}>
+            Выбрано: {selected.size} · {formatBytes(selectedBytes)}
+          </Text>
           <Pressable
             style={styles.cancelBtn}
             onPress={() => {
@@ -797,14 +855,30 @@ export default function DeviceTabScreen() {
           >
             <Text style={styles.btnTxt}>Отмена</Text>
           </Pressable>
-          <Pressable
-            style={[styles.uploadBtn, uploading && { opacity: 0.6 }]}
-            onPress={handleUploadSelected}
-            disabled={uploading}
-          >
-            <Ionicons name="cloud-upload" size={16} color="#fff" />
-            <Text style={styles.btnTxt}>В облако</Text>
-          </Pressable>
+          {toDeleteLocal.length > 0 ? (
+            <Pressable
+              style={[styles.deleteBtn, uploading && styles.btnDisabled]}
+              onPress={handleBatchDeleteLocal}
+              disabled={uploading}
+            >
+              <Ionicons name="trash-outline" size={16} color="#fff" />
+              <Text style={styles.btnTxt} numberOfLines={1}>
+                {`Удалить (${toDeleteLocal.length})`}
+              </Text>
+            </Pressable>
+          ) : null}
+          {toUpload.length > 0 ? (
+            <Pressable
+              style={[styles.uploadBtn, uploading && styles.btnDisabled]}
+              onPress={handleUploadSelected}
+              disabled={uploading}
+            >
+              <Ionicons name="cloud-upload" size={16} color="#fff" />
+              <Text style={styles.btnTxt} numberOfLines={1}>
+                {`В облако (${toUpload.length})`}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -951,7 +1025,12 @@ const styles = StyleSheet.create({
     marginTop: 32,
   },
   bottomBar: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
     backgroundColor: "#141820",
@@ -959,9 +1038,19 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderTopWidth: 1,
     borderTopColor: "#232a36",
+    elevation: 8,
   },
-  bottomTitle: { color: "#f0f4f8", fontSize: 13, fontWeight: "600" },
+  bottomTitle: {
+    flex: 1,
+    minWidth: 96,
+    color: "#f0f4f8",
+    fontSize: 13,
+    fontWeight: "600",
+  },
   cancelBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
     backgroundColor: "#263040",
     paddingHorizontal: 12,
     paddingVertical: 10,
@@ -970,10 +1059,22 @@ const styles = StyleSheet.create({
   uploadBtn: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
     backgroundColor: "#2d7ff9",
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     borderRadius: 8,
   },
+  deleteBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: "#c94040",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+  },
+  btnDisabled: { opacity: 0.6 },
+  listContent: { paddingBottom: 16 },
+  listContentSelecting: { paddingBottom: 120 },
 });

@@ -6,6 +6,7 @@ export interface ViewerItem {
   msgId?: number;
   text?: string;
   isLocal?: boolean;
+  filePath?: string;
 }
 
 let currentItems: ViewerItem[] = [];

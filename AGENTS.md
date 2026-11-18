@@ -49,4 +49,12 @@ Docs: https://docs.expo.dev/eas/index.md
   cd android && ./gradlew tasks --console=plain
   ```
 
-- Cleanup: Never leave scratch files (run-assemble.bat, diff.txt, temporary logs) behind. Verify they are deleted before finishing the task.
+- **Cleanup**: Never leave scratch files (run-assemble.bat, diff.txt, temporary logs) behind. Verify they are deleted before finishing the task.
+- **Avoid complex bash pipelines with unescaped special characters**: When searching for code or text using `grep`, `awk`, or `sed` in the terminal, never pass raw cyrillic strings or unescaped parentheses/brackets directly into complex inline one-liners. Instead, use simple file path checks, standard TypeScript/Expo commands, or wrap search patterns safely in single quotes without complex shell expansions.
+- **Never concatenate independent commands without separators**: When running terminal commands, never chain separate tools (like `grep`, `cat`, `head`, `sed`) back-to-back without proper shell separators (`&&` or `;`). Each command must be isolated, or performed cleanly via proper file reads.
+- **Never use stream-blocking terminal tools (`grep`, `sed`, `awk` interactively)**: Git Bash on Windows often fails to signal process termination back to the IDE, causing 300-second timeouts. Instead of grepping or streaming via terminal, use direct file reading tools or append `|| true` / run simple node scripts if text processing is strictly needed.
+- **Never pipe build tools into `head` or `tail`**: Do not use pipes like `npx tsc --noEmit 2>&1 | head` or similar. It breaks stream closing in Git Bash on Windows and triggers 300-second timeouts. Run typecheck and lint commands directly without truncation:
+  ```bash
+  npx tsc --noEmit
+  npx expo lint
+  ```
