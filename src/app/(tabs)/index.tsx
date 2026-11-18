@@ -6,7 +6,7 @@ import { Image } from "expo-image";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -23,11 +23,16 @@ import {
 } from "react-native";
 import { createMutex, runPool } from "../../lib/concurrency";
 import {
-  getCloudMatchSet,
   getPendingChat,
+  getUploadedLocalMap,
+  hasUploadPrivacyAck,
+  isRandomIdPending,
   loadSettings,
+  removeLocalCloudLink,
   removePendingChat,
+  saveLocalCloudLink,
   savePendingChat,
+  setUploadPrivacyAck,
   upsertCloudDoc,
 } from "../../lib/db";
 import { setViewerSession } from "../../lib/viewerStore";
@@ -36,12 +41,14 @@ import {
   docEternalUrl,
   docToAttachment,
   docToCloudDoc,
+  fetchDocFromMessage,
   FloodControlError,
   formatBytes,
+  generateRandomId,
   sendDocMessage,
   uploadFileToDocs,
 } from "../../lib/vk";
-import { deleteFromVkCloud, VK_CLOUD_DIR } from "../../lib/downloads";
+import { deleteDownloaded, VK_CLOUD_DIR } from "../../lib/downloads";
 
 const ROOT_PATH = "/storage/emulated/0";
 const PHOTO_EXTS = new Set([
@@ -98,6 +105,17 @@ function getExt(name: string): string {
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
 }
 
+type UploadedLocalMap = Map<
+  string,
+  { size: number; mtime: number; docKey: string; msgId: number }
+>;
+
+interface LocalFileInfo {
+  uri: string;
+  size: number;
+  mtimeSec: number;
+}
+
 function buildUniqueName(name: string): string {
   const idx = name.lastIndexOf(".");
   const d = new Date();
@@ -110,12 +128,66 @@ function buildUniqueName(name: string): string {
   return `${name.slice(0, idx)}_${stamp}${name.slice(idx)}`;
 }
 
+/**
+ * Размер/дата файла; exists = false и mtime = 0, если определить не удалось.
+ */
+async function statFileInfo(
+  uri: string,
+  fallbackSize: number,
+  fallbackMtime: number,
+): Promise<{ exists: boolean; size: number; mtimeSec: number }> {
+  try {
+    const info = await LegacyFS.getInfoAsync(uri);
+    if (info.exists) {
+      const raw = Number(info.modificationTime ?? 0);
+      const mtimeSec = raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+      return {
+        exists: true,
+        size: Number(info.size ?? fallbackSize),
+        mtimeSec: mtimeSec || fallbackMtime,
+      };
+    }
+  } catch {}
+  return { exists: false, size: fallbackSize, mtimeSec: fallbackMtime };
+}
+
+/**
+ * Файл действительно выгружен, только если есть запись local_cloud для
+ * ЭТОГО файла (uri + размер + mtime). Совпадение имени и размера с облачным
+ * документом ничего не доказывает (B-01).
+ */
+function isUploadedLocally(
+  uploaded: UploadedLocalMap,
+  item: MediaEntry,
+): boolean {
+  const link = uploaded.get(item.uri);
+  if (!link) return false;
+  if (link.size !== item.size) return false;
+  if (!link.mtime) return true;
+  return Math.abs(link.mtime - item.mtimeSec) <= 5;
+}
+
+/** random_id, не занятый другой записью очереди отправки (B-04). */
+async function generateUniqueRandomId(): Promise<number> {
+  for (let i = 0; i < 10; i++) {
+    const id = generateRandomId();
+    if (!(await isRandomIdPending(id))) return id;
+  }
+  return generateRandomId();
+}
+
+/**
+ * Переносит файл в папку «уже загруженных» и возвращает его точное новое
+ * расположение (B-03: без перемещения между альбомами MediaStore).
+ */
 async function moveFileToDir(
   fileUri: string,
   targetDirPath: string,
-): Promise<void> {
+  fallbackSize: number,
+  fallbackMtime: number,
+): Promise<LocalFileInfo | null> {
   const srcFile = new File(fileUri);
-  if (!srcFile.exists) return;
+  if (!srcFile.exists) return null;
 
   const cleanDir = targetDirPath.replace(/\/+$/, "");
   const destDir = new Directory(toFileUri(cleanDir));
@@ -129,21 +201,71 @@ async function moveFileToDir(
       srcFile.rename(buildUniqueName(srcFile.name));
     }
     srcFile.move(destDir);
-    return;
+    // После rename/move объект File указывает на новое расположение —
+    // берём фактический URI, а не склейку пути вручную.
+    if (!srcFile.exists) return null;
+    const finalUri = toFileUri(srcFile.uri);
+    const info = await statFileInfo(finalUri, fallbackSize, fallbackMtime);
+    return { uri: finalUri, size: info.size, mtimeSec: info.mtimeSec };
   } catch {
+    // Fallback через MediaLibrary — тоже без addAssetsToAlbum (B-03).
+    const albumName = cleanDir.split("/").pop() || "vkUploaded";
+    const holder: { asset: MediaLibrary.Asset | null } = { asset: null };
     await albumMutex.runExclusive(async () => {
-      const albumName = cleanDir.split("/").pop() || "vkUploaded";
-      const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
       const album = await MediaLibrary.getAlbumAsync(albumName);
       if (album) {
-        await MediaLibrary.addAssetsToAlbumAsync([asset], album, false);
-      } else {
+        holder.asset = await MediaLibrary.createAssetAsync(srcFile.uri, album);
+        return;
+      }
+      try {
+        // Альбом создаётся сразу с файлом внутри — без диалога перемещения.
+        const newAlbum = await MediaLibrary.createAlbumAsync(
+          albumName,
+          undefined,
+          false,
+          srcFile.uri,
+        );
+        const page = await MediaLibrary.getAssetsAsync({
+          album: newAlbum,
+          first: 100,
+          mediaType: ["photo", "video"],
+          sortBy: "creationTime",
+        });
+        const matches = page.assets
+          .filter(
+            (a) => a.filename.toLowerCase() === srcFile.name.toLowerCase(),
+          )
+          .sort((a, b) => b.creationTime - a.creationTime);
+        holder.asset = matches[0] ?? null;
+      } catch {
+        holder.asset = null;
+      }
+      if (!holder.asset) {
+        // Платформа без initialAssetLocalUri — создаём ассет и альбом.
+        const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
         await MediaLibrary.createAlbumAsync(albumName, asset, false);
+        holder.asset = asset;
       }
     });
+
+    const asset = holder.asset;
+    if (!asset) {
+      // Где именно оказался файл — неизвестно, исходник оставляем на месте.
+      return null;
+    }
+    // Удалять исходник можно только после подтверждения, что ассет реально
+    // создан: иначе потеряется единственная копия файла.
+    const assetInfo = await statFileInfo(asset.uri, fallbackSize, fallbackMtime);
+    if (!assetInfo.exists) return null;
+    if (fallbackSize > 0 && assetInfo.size !== fallbackSize) return null;
     try {
       if (srcFile.exists) srcFile.delete();
     } catch {}
+    return {
+      uri: toFileUri(asset.uri),
+      size: assetInfo.size,
+      mtimeSec: assetInfo.mtimeSec,
+    };
   }
 }
 
@@ -156,7 +278,9 @@ export default function DeviceTabScreen() {
   const [currentPath, setCurrentPath] = useState(ROOT_PATH);
   const [dirs, setDirs] = useState<DirEntry[]>([]);
   const [media, setMedia] = useState<MediaEntry[]>([]);
-  const [cloudMatches, setCloudMatches] = useState<Set<string>>(new Set());
+  const [uploadedLocal, setUploadedLocal] = useState<UploadedLocalMap>(
+    new Map(),
+  );
   const [sortMode, setSortMode] = useState<SortMode>("size");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectMode, setSelectMode] = useState(false);
@@ -173,17 +297,31 @@ export default function DeviceTabScreen() {
   >(new Map());
   const stopUploadRef = useRef(false);
   const uploadDoneRef = useRef(0);
+  // Текущая открытая папка и признак выгрузки — чтобы поздние ответы
+  // сканирования/выгрузки не подменяли список чужой папки (B-07).
+  const currentPathRef = useRef(currentPath);
+  const uploadingRef = useRef(false);
 
-  const loadCloudMatches = useCallback(async () => {
-    const matches = await getCloudMatchSet();
-    setCloudMatches(matches);
+  useEffect(() => {
+    currentPathRef.current = currentPath;
+  }, [currentPath]);
+
+  const loadUploadedLocal = useCallback(async () => {
+    const map = await getUploadedLocalMap();
+    setUploadedLocal(map);
   }, []);
 
   const scanFolder = useCallback(
     async (targetPath: string, myScanId: number, background = false) => {
+      // Устаревшим считается и «старый» скан, и скан другой папки:
+      // последний вызов должен соответствовать текущему пути (B-07).
+      const isStale = () =>
+        scanIdRef.current !== myScanId ||
+        currentPathRef.current !== targetPath;
+
       const dir = new Directory(toFileUri(targetPath));
       if (!dir.exists) {
-        if (scanIdRef.current !== myScanId) return;
+        if (isStale()) return;
         setDirs([]);
         setMedia([]);
         if (!background) setError(`Папка не найдена: ${targetPath}`);
@@ -202,7 +340,7 @@ export default function DeviceTabScreen() {
       }> = [];
 
       for (const item of items) {
-        if (scanIdRef.current !== myScanId) return;
+        if (isStale()) return;
         if (item instanceof Directory) {
           nextDirs.push({
             name: item.name,
@@ -221,7 +359,7 @@ export default function DeviceTabScreen() {
         }
       }
 
-      if (scanIdRef.current !== myScanId) return;
+      if (isStale()) return;
       nextDirs.sort((a, b) => a.name.localeCompare(b.name));
       setDirs(nextDirs);
       setHasAccess(true);
@@ -233,10 +371,10 @@ export default function DeviceTabScreen() {
         candidates,
         16,
         async (c) => {
-          if (scanIdRef.current !== myScanId) return;
+          if (isStale()) return;
           try {
             const info = await LegacyFS.getInfoAsync(c.uri);
-            if (scanIdRef.current !== myScanId) return;
+            if (isStale()) return;
             if (!info.exists) return;
             const raw = Number(info.modificationTime ?? 0);
             const mtimeSec =
@@ -255,7 +393,7 @@ export default function DeviceTabScreen() {
         () => scanIdRef.current !== myScanId,
       );
 
-      if (scanIdRef.current !== myScanId) return;
+      if (isStale()) return;
       setMedia(nextMedia);
       scanCacheRef.current.set(targetPath, {
         dirs: nextDirs,
@@ -273,7 +411,12 @@ export default function DeviceTabScreen() {
       setError("");
 
       await new Promise((r) => setTimeout(r, 0));
-      if (scanIdRef.current !== myScanId) return;
+      if (
+        scanIdRef.current !== myScanId ||
+        currentPathRef.current !== targetPath
+      ) {
+        return;
+      }
 
       try {
         if (Platform.OS === "android" && Number(Platform.Version) < 30) {
@@ -295,6 +438,7 @@ export default function DeviceTabScreen() {
         if (cached) {
           // Stale-while-revalidate: мгновенно показываем кэш,
           // пересканирование тихо идёт в фоне.
+          if (currentPathRef.current !== targetPath) return;
           setDirs(cached.dirs);
           setMedia(cached.media);
           setHasAccess(true);
@@ -307,7 +451,12 @@ export default function DeviceTabScreen() {
 
         await scanFolder(targetPath, myScanId, false);
       } catch (e: any) {
-        if (scanIdRef.current !== myScanId) return;
+        if (
+          scanIdRef.current !== myScanId ||
+          currentPathRef.current !== targetPath
+        ) {
+          return;
+        }
         setHasAccess(false);
         setError(e?.message ?? String(e));
         setLoadingFolder(false);
@@ -318,12 +467,22 @@ export default function DeviceTabScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      loadCloudMatches();
+      loadUploadedLocal();
       readFolder(currentPath, false);
-    }, [currentPath, loadCloudMatches, readFolder]),
+    }, [currentPath, loadUploadedLocal, readFolder]),
   );
 
   const navigateTo = useCallback((path: string) => {
+    // Во время выгрузки навигация запрещена: иначе завершающий rescan
+    // подменит список файлов другой папки (B-07).
+    if (uploadingRef.current) {
+      Alert.alert(
+        "Идёт выгрузка",
+        "Дождись окончания или нажми «Стоп», чтобы сменить папку.",
+      );
+      return;
+    }
+    currentPathRef.current = path;
     setSelectMode(false);
     setSelected(new Set());
     setDirs([]);
@@ -413,7 +572,7 @@ export default function DeviceTabScreen() {
 
   const selectTop10NotInCloud = () => {
     const bySize = [...media]
-      .filter((m) => !cloudMatches.has(`${m.name}|${m.size}`))
+      .filter((m) => !isUploadedLocally(uploadedLocal, m))
       .sort((a, b) => b.size - a.size)
       .slice(0, 10);
     if (!bySize.length) {
@@ -457,15 +616,38 @@ export default function DeviceTabScreen() {
     }
 
     const peerId = Number(s.peerId);
+    // Ключ очереди привязан к диалогу: pending_chat очищается при смене чата,
+    // поэтому вложения старого диалога не уйдут в новый (B-08).
+    const chatKey = `${s.groupId.replace("-", "")}:${peerId}`;
     const alreadyInUploadedDir =
       currentPath.replace(/\/+$/, "") === s.uploadedDir.replace(/\/+$/, "");
 
+    // Одноразовое предупреждение: файлы становятся документами сообщества,
+    // а в открытой группе любой может получить их по ссылке (S-06).
+    if (!(await hasUploadPrivacyAck())) {
+      const accepted = await new Promise<boolean>((resolve) => {
+        Alert.alert(
+          "Файлы станут документами сообщества",
+          "Файлы загружаются в раздел «Документы» сообщества ВК. В открытой группе они доступны по ссылке любому участнику, поэтому рекомендуется закрытая группа.",
+          [
+            { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
+            { text: "Понятно", onPress: () => resolve(true) },
+          ],
+          // Закрытие диалога «Назад»/тапом мимо не запускает выгрузку.
+          { cancelable: true, onDismiss: () => resolve(false) },
+        );
+      });
+      if (!accepted) return;
+      await setUploadPrivacyAck();
+    }
+
     stopUploadRef.current = false;
+    uploadingRef.current = true;
     uploadDoneRef.current = 0;
     let ok = 0;
     let skipped = 0;
     let failed = 0;
-    let done = 0;
+    let firstErrorMessage = "";
     let lastUploadProgressUpdate = 0;
     let flood = false;
 
@@ -480,13 +662,34 @@ export default function DeviceTabScreen() {
           try {
             if (stopUploadRef.current) return;
 
-            const pkey = `${item.name}|${item.size}`;
+            const pkey = `${chatKey}|${item.uri}|${item.size}|${item.mtimeSec}`;
 
-            // Проверка дубля по (name, size).
-            if (cloudMatches.has(pkey)) {
+            // «Уже в облаке» — только при наличии записи local_cloud именно
+            // для этого файла, а не по совпадению имени и размера (B-01).
+            if (isUploadedLocally(uploadedLocal, item)) {
               skipped++;
-              if (s.moveAfterUpload && !alreadyInUploadedDir) {
-                await moveFileToDir(item.uri, s.uploadedDir);
+              const link = uploadedLocal.get(item.uri);
+              if (s.moveAfterUpload && !alreadyInUploadedDir && link?.docKey) {
+                try {
+                  const moved = await moveFileToDir(
+                    item.uri,
+                    s.uploadedDir,
+                    item.size,
+                    item.mtimeSec,
+                  );
+                  if (moved) {
+                    // Перенос состоялся — связь теперь указывает на новый путь.
+                    await removeLocalCloudLink(item.uri);
+                    await saveLocalCloudLink({
+                      local_path: moved.uri,
+                      size: moved.size,
+                      mtime: moved.mtimeSec,
+                      doc_key: link.docKey,
+                      msg_id: link.msgId,
+                      verified_at: Math.floor(Date.now() / 1000),
+                    });
+                  }
+                } catch {}
               }
               return;
             }
@@ -498,6 +701,18 @@ export default function DeviceTabScreen() {
             const pending = await getPendingChat(pkey);
             let attach = pending?.attach ?? "";
             let savedDoc: any = null;
+            if (pending?.doc_json) {
+              try {
+                savedDoc = JSON.parse(pending.doc_json);
+              } catch {
+                savedDoc = null;
+              }
+            }
+
+            // Один random_id на файл: ретраи и возобновление после flood
+            // не должны создавать дубль сообщения в чате (B-04).
+            let randomId = Number(pending?.random_id ?? 0);
+            if (!randomId) randomId = await generateUniqueRandomId();
 
             if (!attach) {
               try {
@@ -515,12 +730,17 @@ export default function DeviceTabScreen() {
                   },
                 );
                 attach = docToAttachment(savedDoc);
+                // Полный JSON документа сохраняем, чтобы возобновлённая
+                // отправка тоже попала в индекс облака (B-09).
                 await savePendingChat({
                   pkey,
+                  chat_key: chatKey,
                   attach,
                   title: item.name,
                   size: item.size,
                   folder: currentPath,
+                  random_id: randomId,
+                  doc_json: JSON.stringify(savedDoc),
                 });
               } catch (err: any) {
                 if (err instanceof FloodControlError) {
@@ -530,8 +750,23 @@ export default function DeviceTabScreen() {
                   return;
                 }
                 failed++;
+                if (!firstErrorMessage) {
+                  firstErrorMessage = err?.message ?? String(err);
+                }
                 return;
               }
+            } else if (!pending?.random_id) {
+              // Возобновление старой очереди: фиксируем random_id ДО отправки.
+              await savePendingChat({
+                pkey,
+                chat_key: chatKey,
+                attach,
+                title: pending?.title ?? item.name,
+                size: pending?.size ?? item.size,
+                folder: pending?.folder ?? currentPath,
+                random_id: randomId,
+                doc_json: pending?.doc_json ?? "",
+              });
             }
 
             await chatMutex.runExclusive(async () => {
@@ -551,49 +786,108 @@ export default function DeviceTabScreen() {
                 peerId,
                 attach,
                 text,
+                randomId,
               );
               await removePendingChat(pkey);
 
               // Пауза между отправками, чтобы не ловить VK flood (6 Too many requests).
               await new Promise((res) => setTimeout(res, 350));
 
+              // Документ обязан попасть в индекс: берём сохранённый JSON
+              // из очереди (B-09), иначе дозапрашиваем документ из чата.
+              if (!savedDoc) {
+                savedDoc = await fetchDocFromMessage(
+                  s.vkToken,
+                  peerId,
+                  msgId,
+                  attach,
+                );
+              }
               if (savedDoc) {
                 await upsertCloudDoc(docToCloudDoc(savedDoc, msgId, text));
               }
 
+              // Запоминаем ТОЧНОЕ расположение локальной копии — только по
+              // этой записи потом можно безопасно удалять файл (B-01/B-02).
+              let localInfo: LocalFileInfo = {
+                uri: item.uri,
+                size: item.size,
+                mtimeSec: item.mtimeSec,
+              };
               if (s.moveAfterUpload && !alreadyInUploadedDir) {
-                await moveFileToDir(item.uri, s.uploadedDir);
+                try {
+                  const moved = await moveFileToDir(
+                    item.uri,
+                    s.uploadedDir,
+                    item.size,
+                    item.mtimeSec,
+                  );
+                  if (moved) localInfo = moved;
+                } catch {}
+              }
+
+              if (savedDoc) {
+                try {
+                  await saveLocalCloudLink({
+                    local_path: localInfo.uri,
+                    size: localInfo.size,
+                    mtime: localInfo.mtimeSec,
+                    doc_key: `doc${savedDoc.owner_id}_${savedDoc.id}`,
+                    msg_id: msgId,
+                    verified_at: Math.floor(Date.now() / 1000),
+                  });
+                } catch (e) {
+                  if (__DEV__) {
+                    console.warn("saveLocalCloudLink failed:", e);
+                  }
+                }
               }
 
               ok++;
-              done++;
               uploadDoneRef.current++;
               setUploadStatus(
                 `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${item.name}`,
               );
             });
-          } catch (err) {
+          } catch (err: any) {
             if (err instanceof FloodControlError) {
               flood = true;
               stopUploadRef.current = true;
             }
             failed++;
+            // Первая причина важнее счётчика: покажем её в итоговом алерте (S-08).
+            if (!firstErrorMessage) {
+              firstErrorMessage = err?.message ?? String(err);
+            }
           }
         },
         () => stopUploadRef.current,
       );
-    } catch {
+    } catch (error: any) {
       // Непредвиденная ошибка конвейера — поштучные ошибки уже учтены.
+      if (__DEV__) {
+        console.warn("handleUploadSelected pool failed:", error);
+      }
+      if (!failed) {
+        failed++;
+        firstErrorMessage = error?.message ?? String(error);
+      }
     } finally {
+      uploadingRef.current = false;
       setUploading(false);
       setUploadStatus("");
       setUploadPct(0);
       setSelectMode(false);
       setSelected(new Set());
-      await loadCloudMatches();
+      await loadUploadedLocal();
+
+      // Обновляем ту папку, которая открыта сейчас, а не захваченную
+      // замыканием на момент нажатия «В облако» (B-07).
+      const shownPath = currentPathRef.current;
       scanCacheRef.current.delete(currentPath);
       scanCacheRef.current.delete(s.uploadedDir);
-      await readFolder(currentPath, true);
+      scanCacheRef.current.delete(shownPath);
+      await readFolder(shownPath, true);
 
       if (flood) {
         Alert.alert(
@@ -603,7 +897,11 @@ export default function DeviceTabScreen() {
       } else {
         Alert.alert(
           "Загрузка завершена",
-          `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}`,
+          `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}${
+            failed > 0 && firstErrorMessage
+              ? `\nПричина: ${firstErrorMessage}`
+              : ""
+          }`,
         );
       }
     }
@@ -619,33 +917,58 @@ export default function DeviceTabScreen() {
           { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
           { text: "Удалить", style: "destructive", onPress: () => resolve(true) },
         ],
+        // Закрытие диалога «Назад» или тапом мимо не должно подвешивать UI (B-12).
+        { cancelable: true, onDismiss: () => resolve(false) },
       );
     });
     if (!confirmed) return;
 
     let deleted = 0;
     let failed = 0;
-    for (const item of toDeleteLocal) {
+
+    // Копии в Pictures/vkCloud удаляем одним пакетным вызовом (P-02):
+    // иначе на Android 11+ будет системный диалог на каждый файл.
+    const vkCloudItems = toDeleteLocal.filter((m) =>
+      m.uri.startsWith(VK_CLOUD_DIR),
+    );
+    const otherItems = toDeleteLocal.filter(
+      (m) => !m.uri.startsWith(VK_CLOUD_DIR),
+    );
+
+    if (vkCloudItems.length) {
       try {
-        if (item.uri.startsWith(VK_CLOUD_DIR)) {
-          const res = await deleteFromVkCloud([
-            { title: item.name, ext: item.ext },
-          ]);
-          deleted += res.deleted;
-          failed += res.failed;
-        } else {
-          const file = new File(item.uri);
-          if (file.exists) file.delete();
-          deleted++;
-        }
+        const res = await deleteDownloaded(
+          vkCloudItems.map((m) => ({ localUri: m.uri })),
+        );
+        deleted += res.deleted;
+        failed += res.failed;
+      } catch {
+        failed += vkCloudItems.length;
+      }
+    }
+
+    for (const item of otherItems) {
+      try {
+        const file = new File(item.uri);
+        if (file.exists) file.delete();
+        if (new File(item.uri).exists) failed++;
+        else deleted++;
       } catch {
         failed++;
       }
     }
 
+    // Связь local_cloud убираем только у файлов, которых реально больше нет
+    // на устройстве: иначе при ошибке файл остался бы без привязки к облаку.
+    for (const item of toDeleteLocal) {
+      try {
+        if (!new File(item.uri).exists) await removeLocalCloudLink(item.uri);
+      } catch {}
+    }
+
     scanCacheRef.current.delete(currentPath);
     await readFolder(currentPath, true);
-    await loadCloudMatches();
+    await loadUploadedLocal();
     setSelectMode(false);
     setSelected(new Set());
     Alert.alert(
@@ -664,10 +987,10 @@ export default function DeviceTabScreen() {
 
   const selectedMedia = sortedMedia.filter((m) => selected.has(m.uri));
   const toUpload = selectedMedia.filter(
-    (m) => !cloudMatches.has(`${m.name}|${m.size}`),
+    (m) => !isUploadedLocally(uploadedLocal, m),
   );
   const toDeleteLocal = selectedMedia.filter((m) =>
-    cloudMatches.has(`${m.name}|${m.size}`),
+    isUploadedLocally(uploadedLocal, m),
   );
 
   const relPath =
@@ -754,7 +1077,7 @@ export default function DeviceTabScreen() {
             : styles.listContent
         }
         keyExtractor={(item) => item.uri}
-        extraData={{ selectMode, selected, cloudMatches }}
+        extraData={{ selectMode, selected, uploadedLocal }}
         ListHeaderComponent={
           dirs.length > 0 ? (
             <View style={styles.dirsWrap}>
@@ -776,7 +1099,7 @@ export default function DeviceTabScreen() {
         }
         renderItem={({ item, index }) => {
           const isSelected = selected.has(item.uri);
-          const inCloud = cloudMatches.has(`${item.name}|${item.size}`);
+          const inCloud = isUploadedLocally(uploadedLocal, item);
           return (
             <Pressable
               style={{ width: itemSize, height: itemSize, padding: 1.5 }}

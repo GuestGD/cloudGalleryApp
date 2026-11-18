@@ -19,21 +19,23 @@ import {
   CloudDoc,
   getCloudDocs,
   getMaxCloudMsgId,
+  getStaleCloudDocs,
   loadSettings,
   replaceCloudDocs,
+  updateCloudDocUrls,
   upsertCloudDocs,
 } from "../../lib/db";
 import {
-  deleteFromVkCloud,
-  downloadDocToVkCloud,
+  deleteDownloaded,
+  downloadCloudDoc,
   ensureDownloadPermission,
-  getSafeDownloadName,
-  getVkCloudDownloadedSet,
+  getDownloadedDocKeys,
 } from "../../lib/downloads";
-import { createMutex, runPool } from "../../lib/concurrency";
+import { runPool } from "../../lib/concurrency";
 import { setViewerSession } from "../../lib/viewerStore";
 import {
   formatBytes,
+  refreshDocUrlsForMessages,
   syncCloudFromVk,
   syncCloudIncrementalFromVk,
 } from "../../lib/vk";
@@ -149,7 +151,7 @@ export default function CloudScreen() {
   const itemSize = Math.floor((width - 8) / 3);
 
   const [docs, setDocs] = useState<CloudDoc[]>([]);
-  const [downloadedNames, setDownloadedNames] = useState<Set<string>>(
+  const [downloadedKeys, setDownloadedKeys] = useState<Set<string>>(
     new Set(),
   );
   const [query, setQuery] = useState("");
@@ -162,6 +164,11 @@ export default function CloudScreen() {
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
 
   const [busyBatch, setBusyBatch] = useState(false);
+  // Явный режим активной пакетной операции (B-11): «Стоп» показываем только
+  // во время скачивания, а выделение блокируем на время любой операции.
+  const [batchMode, setBatchMode] = useState<"download" | "delete" | null>(
+    null,
+  );
   const [batchStatus, setBatchStatus] = useState("");
   const [batchPct, setBatchPct] = useState(0);
   const [batchBanner, setBatchBanner] = useState("");
@@ -193,10 +200,10 @@ export default function CloudScreen() {
   const loadLocal = useCallback(async () => {
     const [rows, dlSet] = await Promise.all([
       getCloudDocs(),
-      getVkCloudDownloadedSet(),
+      getDownloadedDocKeys(),
     ]);
     setDocs(rows);
-    setDownloadedNames(dlSet);
+    setDownloadedKeys(dlSet);
   }, []);
 
   useFocusEffect(
@@ -221,6 +228,41 @@ export default function CloudScreen() {
       });
       return () => sub.remove();
     }, [selectMode]),
+  );
+
+  /**
+   * Освежает протухшие временные ссылки документов пачками через
+   * messages.getById (B-06). Ошибки не критичны для синхронизации.
+   */
+  const refreshStaleUrls = useCallback(
+    async (token: string, peerId: number) => {
+      try {
+        const stale = await getStaleCloudDocs(6 * 60 * 60);
+        if (!stale.length) return;
+        setProgressText(`Обновление ссылок: 0 / ${stale.length}`);
+        const fresh = await refreshDocUrlsForMessages(
+          token,
+          peerId,
+          stale.map((d) => d.msg_id),
+          (done, total) =>
+            setProgressText(`Обновление ссылок: ${done} / ${total}`),
+        );
+        const updates: { docKey: string; url: string }[] = [];
+        for (const doc of stale) {
+          const url = fresh.get(doc.doc_key);
+          // url_fetched_at обновляем для ВСЕХ найденных документов, иначе одни
+          // и те же строки будут запрашиваться при каждой синхронизации (B-06).
+          if (url) updates.push({ docKey: doc.doc_key, url });
+        }
+        await updateCloudDocUrls(updates);
+      } catch (error) {
+        // Ссылки обновятся при следующей синхронизации, но причину видно в dev.
+        if (__DEV__) {
+          console.warn("refreshStaleUrls failed:", error);
+        }
+      }
+    },
+    [],
   );
 
   const handleSync = async () => {
@@ -260,6 +302,9 @@ export default function CloudScreen() {
         await replaceCloudDocs(fresh);
         showBanner(`Синхронизировано: ${fresh.length} файлов`);
       }
+      // Инкрементальный sync не обновляет url уже сохранённых строк —
+      // освежаем протухшие ссылки отдельно (B-06).
+      await refreshStaleUrls(s.vkToken, Number(s.peerId));
       await loadLocal();
     } catch (e: any) {
       Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
@@ -269,7 +314,8 @@ export default function CloudScreen() {
     }
   };
 
-  const handleSyncLongPress = async () => {
+  /** Полная пересинхронизация: видимая кнопка, а не только long-press (B-06). */
+  const handleSyncFull = async () => {
     const s = await loadSettings();
     if (!s.vkToken || !s.peerId) {
       Alert.alert(
@@ -287,6 +333,8 @@ export default function CloudScreen() {
           { text: "Отмена", style: "cancel", onPress: () => res(false) },
           { text: "Полная синхро", style: "destructive", onPress: () => res(true) },
         ],
+        // Закрытие диалога «Назад»/тапом мимо не должно оставлять syncing (B-12).
+        { cancelable: true, onDismiss: () => res(false) },
       );
     });
     if (!confirmed) return;
@@ -370,12 +418,12 @@ export default function CloudScreen() {
     let bytes = 0;
     for (const item of selectedItems) {
       bytes += item.size;
-      const safeName = getSafeDownloadName(item.title, item.ext).toLowerCase();
-      if (downloadedNames.has(safeName)) del.push(item);
+      // Точная привязка по doc_key, а не по имени файла (B-02).
+      if (downloadedKeys.has(item.doc_key)) del.push(item);
       else dl.push(item);
     }
     return { toDownload: dl, toDeleteLocal: del, selectedBytes: bytes };
-  }, [selectedItems, downloadedNames]);
+  }, [selectedItems, downloadedKeys]);
 
   const cycleSort = () => {
     setSortMode((prev) =>
@@ -394,6 +442,8 @@ export default function CloudScreen() {
   };
 
   const toggleSelectMode = () => {
+    // Во время пакетной операции выделение не меняем (B-11).
+    if (busyBatch) return;
     if (selectMode) {
       setSelectMode(false);
       setSelectedKeys(new Set());
@@ -403,7 +453,7 @@ export default function CloudScreen() {
   };
 
   const selectAllFiltered = () => {
-    if (!filtered.length) return;
+    if (busyBatch || !filtered.length) return;
     setSelectMode(true);
     setSelectedKeys(new Set(filtered.map((d) => d.doc_key)));
   };
@@ -416,6 +466,7 @@ export default function CloudScreen() {
         ext: d.ext,
         size: d.size,
         msgId: d.msg_id,
+        docKey: d.doc_key,
         text: d.text,
       })),
       index,
@@ -442,6 +493,7 @@ export default function CloudScreen() {
 
     cancelBatchRef.current = false;
     activeCancelFnsRef.current.clear();
+    setBatchMode("download");
     setBusyBatch(true);
     clearBannerTimer();
     setBatchBanner("");
@@ -450,6 +502,7 @@ export default function CloudScreen() {
     let ok = 0;
     let already = 0;
     let failed = 0;
+    let firstErrorMessage = "";
     let done = 0;
     const fracs = new Map<number, number>();
     let lastProgressUpdate = 0;
@@ -476,15 +529,12 @@ export default function CloudScreen() {
           let myCancel: (() => Promise<void>) | null = null;
           let res: "downloaded" | "already";
           try {
-            res = await downloadDocToVkCloud(
-              item.url,
-              item.title,
-              item.ext,
-              (frac) => {
+            res = await downloadCloudDoc(item, {
+              onProgress: (frac) => {
                 fracs.set(idx, frac);
                 recomputePct(false);
               },
-              (fn) => {
+              registerCancel: (fn) => {
                 if (fn) {
                   activeCancelFnsRef.current.add(fn);
                   myCancel = fn;
@@ -493,9 +543,16 @@ export default function CloudScreen() {
                   myCancel = null;
                 }
               },
-            );
-          } catch {
-            failed++;
+            });
+          } catch (err: any) {
+            // Пользователь сам нажал «Стоп» — это не ошибка (B-11).
+            if (!cancelBatchRef.current) {
+              failed++;
+              // Первая причина важнее счётчика: покажем её в баннере (S-08).
+              if (!firstErrorMessage) {
+                firstErrorMessage = err?.message ?? String(err);
+              }
+            }
             done++;
             recomputePct(true);
             return;
@@ -516,21 +573,31 @@ export default function CloudScreen() {
         },
         () => cancelBatchRef.current,
       );
-    } catch {
+    } catch (error: any) {
       // Непредвиденная ошибка пула — поштучные ошибки уже учтены в `failed`.
+      if (__DEV__) {
+        console.warn("handleBatchDownload pool failed:", error);
+      }
+      if (!firstErrorMessage && !failed) {
+        failed++;
+        firstErrorMessage = error?.message ?? String(error);
+      }
     } finally {
       setBusyBatch(false);
+      setBatchMode(null);
       setBatchStatus("");
       setBatchPct(0);
       setSelectMode(false);
       setSelectedKeys(new Set());
 
-      const dlSet = await getVkCloudDownloadedSet();
-      setDownloadedNames(dlSet);
+      const dlSet = await getDownloadedDocKeys();
+      setDownloadedKeys(dlSet);
 
       const stoppedTxt = cancelBatchRef.current ? " (остановлено)" : "";
+      const reasonTxt =
+        failed > 0 && firstErrorMessage ? ` (${firstErrorMessage})` : "";
       showBanner(
-        `Скачивание${stoppedTxt}: новых ${ok}, уже на устройстве ${already}, ошибок ${failed}`,
+        `Скачивание${stoppedTxt}: новых ${ok}, уже на устройстве ${already}, ошибок ${failed}${reasonTxt}`,
       );
     }
   };
@@ -546,17 +613,19 @@ export default function CloudScreen() {
           text: "Удалить",
           style: "destructive",
           onPress: async () => {
+            setBatchMode("delete");
             setBusyBatch(true);
             setBatchPct(0);
             setBatchStatus(
               `Удаление с устройства (${toDeleteLocal.length})...`,
             );
             try {
-              const res = await deleteFromVkCloud(
-                toDeleteLocal.map((d) => ({ title: d.title, ext: d.ext })),
+              // Удаляем строго те локальные копии, чьи doc_key выбраны (B-02).
+              const res = await deleteDownloaded(
+                toDeleteLocal.map((d) => ({ docKey: d.doc_key })),
               );
-              const dlSet = await getVkCloudDownloadedSet();
-              setDownloadedNames(dlSet);
+              const dlSet = await getDownloadedDocKeys();
+              setDownloadedKeys(dlSet);
               setSelectMode(false);
               setSelectedKeys(new Set());
               showBanner(
@@ -564,6 +633,7 @@ export default function CloudScreen() {
               );
             } finally {
               setBusyBatch(false);
+              setBatchMode(null);
               setBatchStatus("");
             }
           },
@@ -593,8 +663,13 @@ export default function CloudScreen() {
           </Text>
         </Pressable>
         <Pressable
-          style={[styles.iconBtn, selectMode && styles.iconBtnActive]}
+          style={[
+            styles.iconBtn,
+            selectMode && styles.iconBtnActive,
+            busyBatch && { opacity: 0.6 },
+          ]}
           onPress={toggleSelectMode}
+          disabled={busyBatch}
         >
           <Ionicons
             name="checkbox-outline"
@@ -605,7 +680,7 @@ export default function CloudScreen() {
         <Pressable
           style={[styles.syncBtn, syncing && { opacity: 0.6 }]}
           onPress={handleSync}
-          onLongPress={handleSyncLongPress}
+          onLongPress={handleSyncFull}
           disabled={syncing}
         >
           {syncing ? (
@@ -647,8 +722,19 @@ export default function CloudScreen() {
             ? `Синхронизация: ${progressText}`
             : `Показано: ${filtered.length} · ${formatBytes(totalBytes)}`}
         </Text>
+        <Pressable
+          style={styles.selectAllBtn}
+          onPress={handleSyncFull}
+          disabled={syncing}
+        >
+          <Text style={styles.selectAllTxt}>Полная синхронизация</Text>
+        </Pressable>
         {selectMode ? (
-          <Pressable style={styles.selectAllBtn} onPress={selectAllFiltered}>
+          <Pressable
+            style={[styles.selectAllBtn, busyBatch && { opacity: 0.6 }]}
+            onPress={selectAllFiltered}
+            disabled={busyBatch}
+          >
             <Text style={styles.selectAllTxt}>
               Выбрать все ({filtered.length})
             </Text>
@@ -662,7 +748,7 @@ export default function CloudScreen() {
           <Text style={styles.progressTxt} numberOfLines={1}>
             {batchStatus} {batchPct > 0 ? `· ${batchPct}%` : ""}
           </Text>
-          {toDownload.length > 0 ? (
+          {batchMode === "download" ? (
             <Pressable style={styles.stopBtn} onPress={handleStopBatch}>
               <Text style={styles.stopTxt}>Стоп</Text>
             </Pressable>
@@ -685,15 +771,11 @@ export default function CloudScreen() {
       <FlashList
         data={filtered}
         numColumns={3}
-        extraData={{ selectMode, selectedKeys, downloadedNames }}
+        extraData={{ selectMode, selectedKeys, downloadedKeys, busyBatch }}
         keyExtractor={(item) => item.doc_key}
         renderItem={({ item, index }) => {
           const isSelected = selectedKeys.has(item.doc_key);
-          const safeName = getSafeDownloadName(
-            item.title,
-            item.ext,
-          ).toLowerCase();
-          const isOnDevice = downloadedNames.has(safeName);
+          const isOnDevice = downloadedKeys.has(item.doc_key);
 
           return (
             <CloudTile
@@ -703,10 +785,13 @@ export default function CloudScreen() {
               isSelected={isSelected}
               isOnDevice={isOnDevice}
               onPress={() => {
+                // Пока идёт пакетная операция, выделение заблокировано (B-11).
+                if (busyBatch) return;
                 if (selectMode) toggleKey(item.doc_key);
                 else openViewer(index);
               }}
               onLongPress={() => {
+                if (busyBatch) return;
                 setSelectMode(true);
                 toggleKey(item.doc_key);
               }}
@@ -814,12 +899,14 @@ const styles = StyleSheet.create({
   chipText: { color: "#e1e7ef", fontSize: 12 },
   statsRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 6,
     paddingHorizontal: 10,
     paddingVertical: 6,
   },
-  stats: { color: "#8a96a8", fontSize: 12 },
+  stats: { color: "#8a96a8", fontSize: 12, flexShrink: 1 },
   selectAllBtn: {
     backgroundColor: "#1e2633",
     paddingHorizontal: 8,

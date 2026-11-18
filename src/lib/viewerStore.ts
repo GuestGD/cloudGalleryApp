@@ -4,6 +4,8 @@ export interface ViewerItem {
   ext: string;
   size: number;
   msgId?: number;
+  /** doc_key облачного документа — идентичность вместо имени файла. */
+  docKey?: string;
   text?: string;
   isLocal?: boolean;
   filePath?: string;

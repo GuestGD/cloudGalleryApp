@@ -14,8 +14,83 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { loadSettings, saveSettings, clearCloudDocs } from "../../lib/db";
-import { detectPeerId } from "../../lib/vk";
+import {
+  loadSettings,
+  saveSettings,
+  clearCloudDocs,
+  clearPendingChat,
+} from "../../lib/db";
+import { detectPeerId, fetchGroupInfo, fetchPeerLabel } from "../../lib/vk";
+
+/** Корни, внутри которых разрешено хранить уже выгруженные файлы (S-01). */
+const ALLOWED_UPLOAD_ROOTS = [
+  "/storage/emulated/0/Pictures",
+  "/storage/emulated/0/DCIM",
+  "/storage/emulated/0/Download",
+];
+
+/** GROUP_ID — только цифры (ведущий «-» у id сообщества отбрасывается). */
+export function sanitizeGroupId(raw: string): string {
+  const digits = String(raw ?? "").replace(/\D/g, "");
+  if (!digits) {
+    throw new Error("ID группы должен содержать только цифры");
+  }
+  return digits;
+}
+
+/**
+ * peer_id: пустая строка (автоопределение) либо целое положительное число.
+ * Текст, отрицательные числа и лишние символы отклоняются (S-01).
+ */
+export function sanitizePeerId(raw: string): string {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  if (!/^\d+$/.test(value)) {
+    throw new Error(
+      "peer_id должен быть целым положительным числом или пустым (автоопределение)",
+    );
+  }
+  const num = Number(value);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error("peer_id должен быть целым положительным числом");
+  }
+  return String(num);
+}
+
+/**
+ * Папка для уже загруженных файлов: /sdcard приводится к /storage/emulated/0
+ * только в начале пути, лишние слэши схлопываются, сегменты «..»/«.» и пути
+ * вне разрешённых корней отклоняются (S-01).
+ */
+export function sanitizeUploadedDir(raw: string): string {
+  let path = String(raw ?? "").trim();
+  if (path.startsWith("file://")) path = path.slice("file://".length);
+
+  // /sdcard — симлинк, но заменяем только префикс, а не первое вхождение.
+  path = path.replace(/^\/sdcard(?=\/|$)/, "/storage/emulated/0");
+  path = path.replace(/\/{2,}/g, "/");
+  if (path.length > 1) path = path.replace(/\/+$/, "");
+
+  if (!path.startsWith("/")) {
+    throw new Error("Путь к папке должен быть абсолютным");
+  }
+
+  const segments = path.split("/");
+  if (segments.some((s) => s === ".." || s === ".")) {
+    throw new Error("Путь к папке не должен содержать «..» или «.»");
+  }
+
+  const allowed = ALLOWED_UPLOAD_ROOTS.some(
+    (root) => path === root || path.startsWith(`${root}/`),
+  );
+  if (!allowed) {
+    throw new Error(
+      `Папка должна находиться внутри:\n${ALLOWED_UPLOAD_ROOTS.join("\n")}`,
+    );
+  }
+
+  return path;
+}
 
 export default function SettingsScreen() {
   const [vkToken, setVkToken] = useState("");
@@ -43,59 +118,158 @@ export default function SettingsScreen() {
   }, []);
 
   const handleImportJson = () => {
+    let parsed: any;
     try {
-      const parsed = JSON.parse(jsonInput);
-      if (parsed.VK_TOKEN) setVkToken(String(parsed.VK_TOKEN));
-      if (parsed.GROUP_ID) setGroupId(String(parsed.GROUP_ID).replace("-", ""));
-      if (parsed.PEER_ID) setPeerId(String(parsed.PEER_ID));
-      if (parsed.UPLOADED_DIR) {
-        setUploadedDir(
-          String(parsed.UPLOADED_DIR).replace("/sdcard", "/storage/emulated/0"),
-        );
-      }
-      setJsonInput("");
-      Alert.alert(
-        "Готово",
-        "Данные подставлены. Нажми «Сохранить и проверить VK».",
-      );
+      parsed = JSON.parse(jsonInput);
     } catch {
       Alert.alert("Ошибка", "Неверный формат JSON");
+      return;
     }
+    if (!parsed || typeof parsed !== "object") {
+      Alert.alert("Ошибка", "Неверный формат JSON");
+      return;
+    }
+
+    const errors: string[] = [];
+
+    if (parsed.VK_TOKEN) {
+      setVkToken(String(parsed.VK_TOKEN).trim());
+    }
+
+    const rawGroupId = parsed.GROUP_ID;
+    if (rawGroupId !== undefined && String(rawGroupId).trim() !== "") {
+      try {
+        setGroupId(sanitizeGroupId(String(rawGroupId)));
+      } catch (e: any) {
+        errors.push(`GROUP_ID: ${e?.message ?? String(e)}`);
+      }
+    }
+
+    const rawPeerId = parsed.PEER_ID;
+    if (rawPeerId !== undefined && String(rawPeerId).trim() !== "") {
+      try {
+        setPeerId(sanitizePeerId(String(rawPeerId)));
+      } catch (e: any) {
+        errors.push(`PEER_ID: ${e?.message ?? String(e)}`);
+      }
+    }
+
+    const rawUploadedDir = parsed.UPLOADED_DIR;
+    if (rawUploadedDir !== undefined && String(rawUploadedDir).trim() !== "") {
+      try {
+        setUploadedDir(sanitizeUploadedDir(String(rawUploadedDir)));
+      } catch (e: any) {
+        // Невалидный путь не подставляем: остаётся прежнее значение (S-01).
+        errors.push(`UPLOADED_DIR: ${e?.message ?? String(e)}`);
+      }
+    }
+
+    setJsonInput("");
+
+    if (errors.length) {
+      Alert.alert(
+        "Проверь данные",
+        `${errors.join("\n\n")}\n\nНевалидные значения не подставлены.`,
+      );
+      return;
+    }
+
+    Alert.alert(
+      "Готово",
+      "Данные подставлены. Нажми «Сохранить и проверить VK».",
+    );
+  };
+
+  /** Подтверждение получателя: файлы уйдут именно в этот диалог (S-01). */
+  const confirmPeer = async (token: string, peer: string) => {
+    const label = await fetchPeerLabel(token, Number(peer));
+    return new Promise<boolean>((resolve) => {
+      Alert.alert(
+        "Подтверди получателя",
+        `Файлы будут отправляться в диалог: ${label ?? "неизвестный диалог"} (peer_id: ${peer}). Сохранить?`,
+        [
+          { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
+          { text: "Сохранить", onPress: () => resolve(true) },
+        ],
+        // Закрытие диалога «Назад»/тапом мимо не должно подвешивать UI.
+        { cancelable: true, onDismiss: () => resolve(false) },
+      );
+    });
   };
 
   const handleSaveAndTest = async () => {
     const cleanToken = vkToken.trim();
-    if (!cleanToken || !groupId.trim()) {
-      Alert.alert("Внимание", "Укажи VK_TOKEN и GROUP_ID");
+    if (!cleanToken) {
+      Alert.alert("Внимание", "Укажи VK_TOKEN");
       return;
     }
+
+    // Ручной ввод проходит ту же проверку, что и импорт JSON (S-01).
+    let cleanGroupId: string;
+    let cleanPeerId: string;
+    let cleanUploadedDir: string;
+    try {
+      cleanGroupId = sanitizeGroupId(groupId);
+      cleanPeerId = sanitizePeerId(peerId);
+      cleanUploadedDir = sanitizeUploadedDir(uploadedDir);
+    } catch (e: any) {
+      Alert.alert("Проверь данные", e?.message ?? String(e));
+      return;
+    }
+    // Показываем пользователю нормализованные значения.
+    setGroupId(cleanGroupId);
+    setUploadedDir(cleanUploadedDir);
+
     setBusy(true);
     try {
-      let resolvedPeer = peerId.trim();
-      if (!resolvedPeer) {
+      // Токен и сообщество проверяем ВСЕГДА, даже если peer_id уже заполнен,
+      // иначе «проверка» ничего не проверяет (S-06).
+      const group = await fetchGroupInfo(cleanToken, cleanGroupId);
+
+      let resolvedPeer = cleanPeerId;
+      if (resolvedPeer) {
+        // Ручной или изменившийся peer_id подтверждаем у пользователя.
+        if (resolvedPeer !== loadedPeerId) {
+          const confirmed = await confirmPeer(cleanToken, resolvedPeer);
+          if (!confirmed) return;
+        }
+      } else {
         const detected = await detectPeerId(cleanToken);
         resolvedPeer = String(detected);
         setPeerId(resolvedPeer);
       }
+
       const chatChanged =
-        groupId !== loadedGroupId || resolvedPeer !== loadedPeerId;
+        cleanGroupId !== loadedGroupId || resolvedPeer !== loadedPeerId;
       await saveSettings({
         vkToken: cleanToken,
-        groupId,
+        groupId: cleanGroupId,
         peerId: resolvedPeer,
-        uploadedDir,
+        uploadedDir: cleanUploadedDir,
         moveAfterUpload,
       });
+
+      // Открытая группа публикует документы в разделе «Документы» сообщества.
+      const openGroupWarning = group.isClosed
+        ? ""
+        : `\n\n⚠️ Группа «${group.name}» открытая: загруженные документы видны в разделе «Документы» сообщества по ссылке. Рекомендуется закрытая группа.`;
+
       if (chatChanged) {
+        // Очередь недоотправленных вложений принадлежала старому чату —
+        // её нельзя отправлять в новый диалог (B-08).
+        await clearPendingChat();
         await clearCloudDocs();
-        setLoadedGroupId(groupId);
+        setLoadedGroupId(cleanGroupId);
         setLoadedPeerId(resolvedPeer);
         Alert.alert(
           "Chat settings changed",
-          "Cloud index was reset. Please run sync on the Cloud tab.",
+          `Cloud index and pending upload queue were reset. Please run sync on the Cloud tab.\n\nСообщество: ${group.name} (id ${group.id})\npeer_id = ${resolvedPeer}${openGroupWarning}`,
         );
       } else {
-        Alert.alert("Успех", `Настройки сохранены!\npeer_id = ${resolvedPeer}`);
+        Alert.alert(
+          "Успех",
+          `Настройки сохранены!\nСообщество: ${group.name} (id ${group.id})\npeer_id = ${resolvedPeer}${openGroupWarning}`,
+        );
       }
     } catch (e: any) {
       Alert.alert("Ошибка VK API", e?.message ?? String(e));
@@ -136,18 +310,22 @@ export default function SettingsScreen() {
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
       <Text style={styles.section}>Быстрый импорт из config.json</Text>
+      <Text style={styles.label}>
+        Вставка скрыта: токен из JSON не отображается на экране (S-04)
+      </Text>
       <TextInput
-        style={[styles.input, styles.multiline]}
+        style={styles.input}
         value={jsonInput}
         onChangeText={setJsonInput}
         placeholder="Вставь текст config.json целиком..."
         placeholderTextColor="#6b7688"
-        multiline
+        secureTextEntry={true}
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
         importantForAutofill="no"
         autoComplete="off"
+        textContentType="none"
       />
       <Pressable style={styles.btnSecondary} onPress={handleImportJson}>
         <Text style={styles.btnText}>Заполнить из JSON</Text>
@@ -238,7 +416,6 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     fontSize: 14,
   },
-  multiline: { minHeight: 70, textAlignVertical: "top" },
   row: {
     flexDirection: "row",
     justifyContent: "space-between",

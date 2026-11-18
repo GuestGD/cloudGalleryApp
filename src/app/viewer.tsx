@@ -24,12 +24,19 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { scheduleOnRN } from "react-native-worklets";
-import { loadSettings, removeCloudDocByMsgId } from "../lib/db";
 import {
-  deleteFromVkCloud,
+  countCloudDocsByMsgId,
+  getCloudDocKeysByMsgId,
+  loadSettings,
+  removeCloudDocByDocKey,
+  removeLocalCloudLink,
+} from "../lib/db";
+import {
+  deleteDownloaded,
+  downloadCloudDoc,
   downloadDocToVkCloud,
   ensureDownloadPermission,
-  isFileInVkCloud,
+  isDocDownloaded,
   VK_CLOUD_DIR,
 } from "../lib/downloads";
 import {
@@ -220,11 +227,21 @@ export default function ViewerScreen() {
   const current = items[activeIndex];
 
   useEffect(() => {
-    if (!current || current.isLocal) {
+    if (!current || current.isLocal || !current.docKey) {
       setIsDownloaded(false);
       return;
     }
-    setIsDownloaded(isFileInVkCloud(current.title, current.ext));
+    let cancelled = false;
+    isDocDownloaded(current.docKey)
+      .then((ok) => {
+        if (!cancelled) setIsDownloaded(ok);
+      })
+      .catch(() => {
+        if (!cancelled) setIsDownloaded(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [current]);
 
   useEffect(() => {
@@ -267,12 +284,22 @@ export default function ViewerScreen() {
         return;
       }
 
-      await downloadDocToVkCloud(
-        current.url,
-        current.title,
-        current.ext,
-        (frac) => setDownloadPct(Math.round(frac * 100)),
-      );
+      if (current.docKey) {
+        await downloadCloudDoc(
+          {
+            doc_key: current.docKey,
+            msg_id: current.msgId ?? 0,
+            url: current.url,
+            title: current.title,
+            ext: current.ext,
+          },
+          { onProgress: (frac) => setDownloadPct(Math.round(frac * 100)) },
+        );
+      } else {
+        await downloadDocToVkCloud(current.url, current.title, current.ext, {
+          onProgress: (frac) => setDownloadPct(Math.round(frac * 100)),
+        });
+      }
       setIsDownloaded(true);
     } catch (e: any) {
       Alert.alert("Ошибка скачивания", e?.message ?? String(e));
@@ -284,12 +311,18 @@ export default function ViewerScreen() {
 
   const handleDeleteFromDevice = async () => {
     if (!current || deletingLocal) return;
+    if (!current.docKey) {
+      Alert.alert(
+        "Ошибка",
+        "Не удалось определить документ — удаление по имени файла небезопасно.",
+      );
+      return;
+    }
     setDeletingLocal(true);
     try {
-      const res = await deleteFromVkCloud([
-        { title: current.title, ext: current.ext },
-      ]);
-      setIsDownloaded(isFileInVkCloud(current.title, current.ext));
+      // Удаляем ровно эту локальную копию по doc_key (B-02).
+      const res = await deleteDownloaded([{ docKey: current.docKey }]);
+      setIsDownloaded(await isDocDownloaded(current.docKey));
       if (res.failed > 0) {
         Alert.alert("Ошибка", "Не удалось удалить файл с устройства.");
       }
@@ -312,21 +345,24 @@ export default function ViewerScreen() {
             { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
             { text: "Удалить", style: "destructive", onPress: () => resolve(true) },
           ],
+          // Закрытие диалога «Назад»/тапом мимо не должно оставлять UI занятым (B-12).
+          { cancelable: true, onDismiss: () => resolve(false) },
         );
       });
       if (!confirmed) return;
 
       const isVkCloud = current.url.startsWith(VK_CLOUD_DIR);
       if (isVkCloud) {
-        const res = await deleteFromVkCloud([
-          { title: current.title, ext: current.ext },
-        ]);
+        // Точный URI, а не имя файла: одноимённых копий может быть много (B-02).
+        const res = await deleteDownloaded([{ localUri: current.url }]);
         if (res.failed > 0) {
           throw new Error("Не удалось удалить файл.");
         }
+        await removeLocalCloudLink(current.url);
       } else {
         const file = new File(current.url);
         if (file.exists) file.delete();
+        await removeLocalCloudLink(current.url);
       }
 
       const next = items.filter((_, idx) => idx !== activeIndex);
@@ -347,7 +383,21 @@ export default function ViewerScreen() {
   const handleDeleteFromChat = async () => {
     if (!current?.msgId) return;
     const msgId = current.msgId;
-    Alert.alert("Удалить из облака?", "Сообщение будет удалено из чата ВК.", [
+
+    // Одно сообщение VK может содержать несколько документов, а
+    // messages.delete удаляет сообщение целиком (B-05).
+    let total = 0;
+    try {
+      total = await countCloudDocsByMsgId(msgId);
+    } catch {
+      total = 0;
+    }
+    const warning =
+      total > 1
+        ? `В этом сообщении ${total} файлов — будут удалены ВСЕ. Действие необратимо для всех участников чата.`
+        : "Сообщение будет удалено из чата ВК. Действие необратимо для всех участников.";
+
+    Alert.alert("Удалить из облака?", warning, [
       { text: "Отмена", style: "cancel" },
       {
         text: "Удалить",
@@ -355,8 +405,12 @@ export default function ViewerScreen() {
         onPress: async () => {
           try {
             const s = await loadSettings();
+            const docKeys = await getCloudDocKeysByMsgId(msgId);
             await deleteChatMessage(s.vkToken, msgId);
-            await removeCloudDocByMsgId(msgId);
+            // Удаляем записи индекса по doc_key, а не «всё по msg_id» (B-05).
+            for (const docKey of docKeys) {
+              await removeCloudDocByDocKey(docKey);
+            }
             removeViewerItemByMsgId(msgId);
 
             const next = items.filter((i) => i.msgId !== msgId);

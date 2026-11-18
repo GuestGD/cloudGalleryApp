@@ -4,6 +4,13 @@ import type { CloudDoc } from "./db";
 const API_URL = "https://api.vk.com/method/";
 const API_VERSION = "5.131";
 
+/** Таймаут одного запроса к VK API (S-07). */
+const VK_FETCH_TIMEOUT_MS = 30_000;
+/** Сколько ждём прогресса/завершения выгрузки файла, прежде чем отменить её (S-07). */
+const UPLOAD_IDLE_TIMEOUT_MS = 60_000;
+/** peer_id начиная с этого значения — это чат/беседа, а не пользователь. */
+const PEER_ID_CHAT_THRESHOLD = 2_000_000_000;
+
 const PHOTO_EXTS = new Set([
   "jpg",
   "jpeg",
@@ -50,29 +57,44 @@ export async function vkCall<T = any>(
     v: API_VERSION,
   });
 
-  const resp = await fetch(API_URL + method, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  });
+  // AbortController, а не AbortSignal.timeout: последний есть не во всех
+  // сборках Hermes (S-07).
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), VK_FETCH_TIMEOUT_MS);
 
-  if (!resp.ok) {
-    throw new Error("VK HTTP Error: " + resp.status);
-  }
+  try {
+    const resp = await fetch(API_URL + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body,
+      signal: controller.signal,
+    });
 
-  const json = await resp.json();
-  if (json.error) {
-    const code = Number(json.error.error_code ?? 0);
-    const msg = `${method}: ${json.error.error_msg} (${code})`;
-    if (code === 9) {
-      throw new FloodControlError(msg);
+    if (!resp.ok) {
+      throw new Error("VK HTTP Error: " + resp.status);
     }
-    if (code === 6) {
-      throw new TooManyRequestsError(msg);
+
+    const json = await resp.json();
+    if (json.error) {
+      const code = Number(json.error.error_code ?? 0);
+      const msg = `${method}: ${json.error.error_msg} (${code})`;
+      if (code === 9) {
+        throw new FloodControlError(msg);
+      }
+      if (code === 6) {
+        throw new TooManyRequestsError(msg);
+      }
+      throw new Error(msg);
     }
-    throw new Error(msg);
+    return json.response as T;
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      throw new Error("Таймаут запроса к VK API");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return json.response as T;
 }
 
 export async function vkCallWithRetry<T = any>(
@@ -137,6 +159,103 @@ export async function detectPeerId(token: string): Promise<number> {
   throw new Error(
     `Внимание: найдено несколько собеседников!\nВо избежание отправки файлов посторонним укажи peer_id вручную:\n\n${details}`,
   );
+}
+
+/**
+ * Отображаемое имя получателя (S-01): пользователь, беседа или сообщество.
+ * Ошибка сети не должна блокировать сохранение настроек, поэтому при сбое
+ * возвращается null — вызывающая сторона покажет нейтральную подпись.
+ */
+export async function fetchPeerLabel(
+  token: string,
+  peerId: number,
+): Promise<string | null> {
+  try {
+    if (peerId > 0 && peerId < PEER_ID_CHAT_THRESHOLD) {
+      const res = await vkCallWithRetry<any>(token, "users.get", {
+        user_ids: peerId,
+        fields: "screen_name",
+      });
+      const user = Array.isArray(res) ? res[0] : res?.items?.[0];
+      if (!user) return null;
+      const name = `${user.first_name ?? ""} ${user.last_name ?? ""}`.trim();
+      if (name) return name;
+      return user.screen_name ? `@${user.screen_name}` : null;
+    }
+
+    const res = await vkCallWithRetry<{
+      items?: any[];
+      profiles?: any[];
+      groups?: any[];
+    }>(token, "messages.getConversationsById", {
+      peer_ids: peerId,
+      extended: 1,
+    });
+
+    const conv = res.items?.[0];
+    const title = String(conv?.chat_settings?.title ?? "").trim();
+    if (title) return title;
+
+    const groups: any[] = res.groups ?? [];
+    const group = groups.find(
+      (g) => PEER_ID_CHAT_THRESHOLD + Number(g.id) === peerId,
+    );
+    if (group?.name) return String(group.name);
+
+    const profiles: any[] = res.profiles ?? [];
+    const profile = profiles.find((p) => Number(p.id) === peerId);
+    if (profile) {
+      const name = `${profile.first_name ?? ""} ${profile.last_name ?? ""}`.trim();
+      if (name) return name;
+    }
+
+    return null;
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("fetchPeerLabel failed:", error);
+    }
+    return null;
+  }
+}
+
+export interface VkGroupInfo {
+  id: number;
+  name: string;
+  screenName: string;
+  /** Закрытая группа: документы сообщества не видны посторонним (S-06). */
+  isClosed: boolean;
+}
+
+/**
+ * Проверка токена и сообщества (S-06): groups.getById заодно подтверждает,
+ * что токен валиден и у него есть доступ к этой группе.
+ */
+export async function fetchGroupInfo(
+  token: string,
+  groupId: string,
+): Promise<VkGroupInfo> {
+  const cleanGroup = String(groupId ?? "").trim().replace(/-/g, "");
+  if (!cleanGroup) {
+    throw new Error("GROUP_ID не указан");
+  }
+
+  const res = await vkCallWithRetry<any>(token, "groups.getById", {
+    group_id: cleanGroup,
+    fields: "is_closed",
+  });
+
+  // VK API 5.131 отвечает { groups: [...] }, старые версии — массивом.
+  const raw = Array.isArray(res) ? res[0] : (res?.groups?.[0] ?? res);
+  if (!raw || (!raw.id && !raw.name)) {
+    throw new Error("Сообщество не найдено или токен не имеет к нему доступа");
+  }
+
+  return {
+    id: Number(raw.id ?? cleanGroup),
+    name: String(raw.name ?? cleanGroup),
+    screenName: String(raw.screen_name ?? ""),
+    isClosed: Number(raw.is_closed ?? 0) !== 0,
+  };
 }
 
 export function pickPreviewUrl(doc: any): string {
@@ -237,12 +356,36 @@ export async function uploadFileToDocs(
   title: string,
   onProgress?: (fraction: number) => void,
 ): Promise<any> {
-  const cleanGroup = groupId.trim().replace("-", "");
+  const cleanGroup = groupId.trim().replace(/-/g, "");
   const upSrv = await vkCallWithRetry<{ upload_url: string }>(
     token,
     "docs.getWallUploadServer",
     { group_id: cleanGroup },
   );
+
+  // Watchdog (S-07): если VK перестал отдавать прогресс и uploadAsync не
+  // завершился за 60 с, загрузка отменяется — иначе UI висит навсегда.
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let failUpload: ((err: Error) => void) | null = null;
+  let finished = false;
+
+  const stopWatchdog = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const armWatchdog = () => {
+    // Поздний прогресс после завершения/отмены не должен оживлять таймер.
+    if (finished) return;
+    stopWatchdog();
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      failUpload?.(
+        new Error("Таймаут загрузки файла в VK Docs: нет прогресса 60 секунд"),
+      );
+    }, UPLOAD_IDLE_TIMEOUT_MS);
+  };
 
   const task = LegacyFS.createUploadTask(
     upSrv.upload_url,
@@ -253,13 +396,52 @@ export async function uploadFileToDocs(
       fieldName: "file",
     },
     (p) => {
+      // Прогресс есть — продлеваем ожидание.
+      armWatchdog();
       if (onProgress && p.totalBytesExpectedToSend > 0) {
         onProgress(Math.min(1, p.totalBytesSent / p.totalBytesExpectedToSend));
       }
     },
   );
 
-  const uploadRes = await task.uploadAsync();
+  const uploadOnce = () =>
+    new Promise<Awaited<ReturnType<typeof task.uploadAsync>>>((resolve, reject) => {
+      let done = false;
+      failUpload = (err: Error) => {
+        if (done) return;
+        done = true;
+        finished = true;
+        stopWatchdog();
+        task.cancelAsync().catch(() => {});
+        reject(err);
+      };
+      task.uploadAsync().then(
+        (res) => {
+          if (done) return;
+          done = true;
+          finished = true;
+          stopWatchdog();
+          resolve(res);
+        },
+        (err) => {
+          if (done) return;
+          done = true;
+          finished = true;
+          stopWatchdog();
+          reject(err);
+        },
+      );
+    });
+
+  let uploadRes: Awaited<ReturnType<typeof task.uploadAsync>>;
+  armWatchdog();
+  try {
+    uploadRes = await uploadOnce();
+  } finally {
+    finished = true;
+    stopWatchdog();
+    failUpload = null;
+  }
   if (!uploadRes || uploadRes.status < 200 || uploadRes.status >= 300) {
     throw new Error(
       `Ошибка загрузки файла (HTTP ${uploadRes?.status ?? "unknown"})`,
@@ -289,14 +471,17 @@ export async function sendDocMessage(
   peerId: number,
   attachment: string,
   text: string,
+  randomId: number,
   retries = 3,
 ): Promise<number> {
+  // random_id — механизм идемпотентности VK: при ретрае он ОБЯЗАН быть тем же,
+  // иначе потерянный ответ превращается в дубль сообщения в чате.
   let lastErr: any = null;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const msgId = await vkCall<number>(token, "messages.send", {
         peer_id: peerId,
-        random_id: Math.floor(Math.random() * 2_000_000_000) + 1,
+        random_id: randomId,
         message: text,
         attachment,
       });
@@ -310,6 +495,11 @@ export async function sendDocMessage(
     }
   }
   throw lastErr;
+}
+
+/** random_id в VK — положительное 32-битное число (до 2^31 - 1). */
+export function generateRandomId(): number {
+  return Math.floor(Math.random() * 2_000_000_000) + 1;
 }
 
 export function docToCloudDoc(doc: any, msgId: number, text: string): CloudDoc {
@@ -326,6 +516,7 @@ export function docToCloudDoc(doc: any, msgId: number, text: string): CloudDoc {
     preview_url: pickPreviewUrl(doc),
     text,
     tags_json: JSON.stringify(parseTags(text)),
+    url_fetched_at: Math.floor(Date.now() / 1000),
   };
 }
 
@@ -370,6 +561,7 @@ export async function syncCloudFromVk(
             preview_url: pickPreviewUrl(d),
             text,
             tags_json: tagsJson,
+            url_fetched_at: Math.floor(Date.now() / 1000),
           });
         }
       }
@@ -434,6 +626,106 @@ export async function syncCloudIncrementalFromVk(
   }
 
   return Array.from(map.values());
+}
+
+/** Возвращает свежий объект документа из сообщения чата (B-06, B-09). */
+export async function fetchDocFromMessage(
+  token: string,
+  peerId: number,
+  msgId: number,
+  attachment: string,
+): Promise<any | null> {
+  const match = String(attachment ?? "").match(/^doc(-?\d+)_(\d+)/);
+  if (!match) return null;
+  const docKey = `doc${match[1]}_${match[2]}`;
+  try {
+    const res = await vkCallWithRetry<{ items: any[] }>(
+      token,
+      "messages.getById",
+      { message_ids: msgId, peer_id: peerId },
+    );
+    for (const msg of res.items ?? []) {
+      for (const att of msg.attachments ?? []) {
+        if (att.type !== "doc" || !att.doc) continue;
+        if (`doc${att.doc.owner_id}_${att.doc.id}` === docKey) {
+          return att.doc;
+        }
+      }
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Освежает временную ссылку (url) документа через messages.getById (B-06).
+ * Ссылки VK протухают, поэтому при HTTP 403/404 их нужно перезапрашивать.
+ */
+export async function refreshDocUrl(
+  token: string,
+  peerId: number,
+  msgId: number,
+  docKey: string,
+): Promise<string | null> {
+  if (!msgId) return null;
+  try {
+    const res = await vkCallWithRetry<{ items: any[] }>(
+      token,
+      "messages.getById",
+      { message_ids: msgId, peer_id: peerId },
+    );
+    for (const msg of res.items ?? []) {
+      for (const att of msg.attachments ?? []) {
+        if (att.type !== "doc" || !att.doc) continue;
+        if (`doc${att.doc.owner_id}_${att.doc.id}` !== docKey) continue;
+        const url = String(att.doc.url ?? "");
+        return url || null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Пакетное обновление ссылок сообщений (не более 100 id за вызов).
+ * Возвращает doc_key → свежий url.
+ */
+export async function refreshDocUrlsForMessages(
+  token: string,
+  peerId: number,
+  msgIds: number[],
+  onProgress?: (done: number, total: number) => void,
+): Promise<Map<string, string>> {
+  const unique = Array.from(new Set(msgIds.filter((id) => id > 0)));
+  const result = new Map<string, string>();
+
+  for (let i = 0; i < unique.length; i += 100) {
+    const chunk = unique.slice(i, i + 100);
+    try {
+      const res = await vkCallWithRetry<{ items: any[] }>(
+        token,
+        "messages.getById",
+        { message_ids: chunk.join(","), peer_id: peerId },
+      );
+      for (const msg of res.items ?? []) {
+        for (const att of msg.attachments ?? []) {
+          if (att.type !== "doc" || !att.doc) continue;
+          const key = `doc${att.doc.owner_id}_${att.doc.id}`;
+          const url = String(att.doc.url ?? "");
+          if (url) result.set(key, url);
+        }
+      }
+    } catch {
+      // Одна неудачная пачка не должна ломать всю синхронизацию.
+    }
+    onProgress?.(Math.min(i + chunk.length, unique.length), unique.length);
+    if (i + 100 < unique.length) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
+  return result;
 }
 
 export async function deleteChatMessage(
