@@ -23,6 +23,34 @@ export interface CloudDoc {
   text: string;
   tags_json: string;
   url_fetched_at: number;
+  /** title в нижнем регистре — регистронезависимый поиск в SQL (кириллица тоже). */
+  title_lc: string;
+  /** text в нижнем регистре — регистронезависимый поиск в SQL. */
+  text_lc: string;
+  /** Размеры из preview документа VK; 0, если VK их не отдал (P-09). */
+  width: number;
+  height: number;
+}
+
+export type CloudDocsSortMode = "newest" | "size" | "name";
+
+export interface CloudDocsQuery {
+  query?: string;
+  tag?: string;
+  sortMode?: CloudDocsSortMode;
+}
+
+export interface CloudDocsQueryResult {
+  docs: CloudDoc[];
+  /** Сколько всего строк подходит под фильтр. */
+  totalCount: number;
+  /** Суммарный размер найденных строк в байтах. */
+  totalBytes: number;
+}
+
+export interface CloudTagCount {
+  tag: string;
+  count: number;
 }
 
 /**
@@ -120,11 +148,21 @@ export async function initDb(): Promise<void> {
       preview_url TEXT NOT NULL,
       text TEXT NOT NULL,
       tags_json TEXT NOT NULL,
-      url_fetched_at INTEGER NOT NULL DEFAULT 0
+      url_fetched_at INTEGER NOT NULL DEFAULT 0,
+      title_lc TEXT NOT NULL DEFAULT '',
+      text_lc TEXT NOT NULL DEFAULT '',
+      width INTEGER NOT NULL DEFAULT 0,
+      height INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_cloud_date ON cloud_docs(date DESC);
     CREATE INDEX IF NOT EXISTS idx_cloud_match ON cloud_docs(title, size);
     CREATE INDEX IF NOT EXISTS idx_cloud_msg ON cloud_docs(msg_id);
+    CREATE TABLE IF NOT EXISTS doc_tags (
+      doc_key TEXT NOT NULL,
+      tag TEXT NOT NULL,
+      PRIMARY KEY (doc_key, tag)
+    );
+    CREATE INDEX IF NOT EXISTS idx_doc_tags_tag ON doc_tags(tag);
     CREATE TABLE IF NOT EXISTS pending_chat (
       pkey TEXT PRIMARY KEY NOT NULL,
       attach TEXT NOT NULL,
@@ -161,13 +199,74 @@ export async function initDb(): Promise<void> {
     "url_fetched_at",
     "INTEGER NOT NULL DEFAULT 0",
   );
+  await ensureColumn(db, "cloud_docs", "title_lc", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "cloud_docs", "text_lc", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "cloud_docs", "width", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "cloud_docs", "height", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "pending_chat", "chat_key", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "pending_chat", "random_id", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "pending_chat", "doc_json", "TEXT NOT NULL DEFAULT ''");
 
+  await backfillCloudDocSearchColumns(db);
+  await backfillDocTags(db);
+
   // Старые записи pending_chat не привязаны к диалогу: ключ был «имя|размер»,
   // поэтому их нельзя безопасно отправлять (могли уйти в чужой чат).
   await db.runAsync("DELETE FROM pending_chat WHERE chat_key = ''");
+}
+
+/**
+ * SQLite lower() не знает про кириллицу, поэтому search-колонки заполняем
+ * через .toLowerCase() в JS — один раз для уже существующих строк (P-04).
+ */
+async function backfillCloudDocSearchColumns(
+  db: SQLite.SQLiteDatabase,
+): Promise<void> {
+  const rows = await db.getAllAsync<{
+    doc_key: string;
+    title: string;
+    text: string;
+  }>(
+    `SELECT doc_key, title, text FROM cloud_docs
+     WHERE (title_lc = '' AND title <> '') OR (text_lc = '' AND text <> '')`,
+  );
+  if (!rows.length) return;
+
+  const statement = await db.prepareAsync(
+    "UPDATE cloud_docs SET title_lc = ?, text_lc = ? WHERE doc_key = ?",
+  );
+  try {
+    await db.withTransactionAsync(async () => {
+      for (const row of rows) {
+        await statement.executeAsync(
+          String(row.title ?? "").toLowerCase(),
+          String(row.text ?? "").toLowerCase(),
+          row.doc_key,
+        );
+      }
+    });
+  } finally {
+    await statement.finalizeAsync();
+  }
+}
+
+/** Разовый перенос tags_json → doc_tags для базы, созданной до появления таблицы. */
+async function backfillDocTags(db: SQLite.SQLiteDatabase): Promise<void> {
+  const tagsRow = await db.getFirstAsync<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM doc_tags",
+  );
+  if (Number(tagsRow?.cnt ?? 0) > 0) return;
+
+  // Берём только строки, где теги реально есть — иначе при пустых тегах
+  // бэкфилл повторялся бы на каждом запуске, читая всю таблицу.
+  const rows = await db.getAllAsync<{ doc_key: string; tags_json: string }>(
+    "SELECT doc_key, tags_json FROM cloud_docs WHERE tags_json <> '' AND tags_json <> '[]'",
+  );
+  if (!rows.length) return;
+
+  await db.withTransactionAsync(async () => {
+    await insertDocTags(db, rows);
+  });
 }
 
 
@@ -298,106 +397,151 @@ export async function setUploadPrivacyAck(): Promise<void> {
   );
 }
 
-export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
-  const db = await getDb();
-  if (!docs.length) {
-    await db.withTransactionAsync(async () => {
-      await db.runAsync("DELETE FROM cloud_docs");
-      // Без документов облака связи local_cloud осиротели бы.
-      await db.runAsync("DELETE FROM local_cloud");
-    });
-    return;
+// ---------------------------------------------------------------------------
+// Пачковые записи индекса облака (P-03).
+// SQLite допускает ~999 параметров на запрос, поэтому пачка считается по
+// числу колонок: 17 колонок × 50 строк = 850 параметров.
+// ---------------------------------------------------------------------------
+
+const CLOUD_DOC_COLUMNS =
+  "msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json, url_fetched_at, title_lc, text_lc, width, height";
+const CLOUD_DOC_COLUMN_COUNT = 17;
+const CLOUD_DOC_INSERT_CHUNK = 50;
+const DOC_TAG_INSERT_CHUNK = 400;
+const DOC_KEY_IN_CHUNK = 400;
+
+type SqlParam = string | number;
+
+function cloudDocParams(d: CloudDoc): SqlParam[] {
+  return [
+    Number(d.msg_id ?? 0),
+    d.doc_key,
+    Number(d.owner_id ?? 0),
+    Number(d.doc_id ?? 0),
+    String(d.title ?? ""),
+    Number(d.size ?? 0),
+    String(d.ext ?? ""),
+    Number(d.date ?? 0),
+    String(d.url ?? ""),
+    String(d.preview_url ?? ""),
+    String(d.text ?? ""),
+    String(d.tags_json ?? "[]"),
+    Number(d.url_fetched_at ?? 0),
+    // Поиск идёт по SQL, а lower() в SQLite не понижает регистр кириллицы.
+    String(d.title ?? "").toLowerCase(),
+    String(d.text ?? "").toLowerCase(),
+    Number(d.width ?? 0),
+    Number(d.height ?? 0),
+  ];
+}
+
+/** Мультистрочный INSERT OR REPLACE пачками вместо executeAsync в цикле (P-03). */
+async function insertCloudDocsBatch(
+  db: SQLite.SQLiteDatabase,
+  docs: CloudDoc[],
+): Promise<void> {
+  for (let i = 0; i < docs.length; i += CLOUD_DOC_INSERT_CHUNK) {
+    const chunk = docs.slice(i, i + CLOUD_DOC_INSERT_CHUNK);
+    const rowSql = `(${new Array(CLOUD_DOC_COLUMN_COUNT).fill("?").join(", ")})`;
+    const params: SqlParam[] = [];
+    for (const d of chunk) params.push(...cloudDocParams(d));
+    await db.runAsync(
+      `INSERT OR REPLACE INTO cloud_docs (${CLOUD_DOC_COLUMNS}) VALUES ${chunk.map(() => rowSql).join(", ")}`,
+      params,
+    );
+  }
+}
+
+function parseTagsJson(raw: unknown): string[] {
+  try {
+    const parsed = JSON.parse(String(raw ?? "[]"));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((t): t is string => typeof t === "string" && !!t);
+  } catch {
+    return [];
+  }
+}
+
+/** Удаляет теги указанных документов (пачками по лимиту параметров). */
+async function deleteDocTagsForKeys(
+  db: SQLite.SQLiteDatabase,
+  docKeys: string[],
+): Promise<void> {
+  for (let i = 0; i < docKeys.length; i += DOC_KEY_IN_CHUNK) {
+    const chunk = docKeys.slice(i, i + DOC_KEY_IN_CHUNK);
+    const placeholders = chunk.map(() => "?").join(", ");
+    await db.runAsync(
+      `DELETE FROM doc_tags WHERE doc_key IN (${placeholders})`,
+      chunk,
+    );
+  }
+}
+
+/** Раскладывает tags_json в таблицу doc_tags пачками (P-04). */
+async function insertDocTags(
+  db: SQLite.SQLiteDatabase,
+  docs: { doc_key: string; tags_json: string }[],
+): Promise<void> {
+  const pairs: [string, string][] = [];
+  for (const d of docs) {
+    for (const tag of parseTagsJson(d.tags_json)) {
+      pairs.push([d.doc_key, tag]);
+    }
   }
 
-  const statement = await db.prepareAsync(`
-    INSERT OR REPLACE INTO cloud_docs
-    (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json, url_fetched_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  try {
-    await db.withTransactionAsync(async () => {
-      await db.runAsync("DELETE FROM cloud_docs");
-      for (const d of docs) {
-        await statement.executeAsync(
-          d.msg_id,
-          d.doc_key,
-          d.owner_id,
-          d.doc_id,
-          d.title,
-          d.size,
-          d.ext,
-          d.date,
-          d.url,
-          d.preview_url,
-          d.text,
-          d.tags_json,
-          d.url_fetched_at,
-        );
-      }
-      // Связи на удалённые из чата документы больше не подтверждают, что
-      // локальная копия лежит в облаке, — иначе её разрешат удалить.
-      await db.runAsync(
-        "DELETE FROM local_cloud WHERE doc_key NOT IN (SELECT doc_key FROM cloud_docs)",
-      );
-    });
-  } finally {
-    await statement.finalizeAsync();
+  for (let i = 0; i < pairs.length; i += DOC_TAG_INSERT_CHUNK) {
+    const chunk = pairs.slice(i, i + DOC_TAG_INSERT_CHUNK);
+    const rowSql = "(?, ?)";
+    const params: SqlParam[] = [];
+    for (const [docKey, tag] of chunk) params.push(docKey, tag);
+    await db.runAsync(
+      `INSERT OR REPLACE INTO doc_tags (doc_key, tag) VALUES ${chunk.map(() => rowSql).join(", ")}`,
+      params,
+    );
   }
+}
+
+export async function replaceCloudDocs(docs: CloudDoc[]): Promise<void> {
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync("DELETE FROM cloud_docs");
+    await db.runAsync("DELETE FROM doc_tags");
+    if (!docs.length) {
+      // Без документов облака связи local_cloud осиротели бы.
+      await db.runAsync("DELETE FROM local_cloud");
+      return;
+    }
+    await insertCloudDocsBatch(db, docs);
+    await insertDocTags(db, docs);
+    // Связи на удалённые из чата документы больше не подтверждают, что
+    // локальная копия лежит в облаке, — иначе её разрешат удалить.
+    await db.runAsync(
+      "DELETE FROM local_cloud WHERE doc_key NOT IN (SELECT doc_key FROM cloud_docs)",
+    );
+  });
 }
 
 export async function upsertCloudDoc(d: CloudDoc): Promise<void> {
   const db = await getDb();
-  await db.runAsync(
-    `INSERT OR REPLACE INTO cloud_docs
-     (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json, url_fetched_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    d.msg_id,
-    d.doc_key,
-    d.owner_id,
-    d.doc_id,
-    d.title,
-    d.size,
-    d.ext,
-    d.date,
-    d.url,
-    d.preview_url,
-    d.text,
-    d.tags_json,
-    d.url_fetched_at,
-  );
+  await db.withTransactionAsync(async () => {
+    await insertCloudDocsBatch(db, [d]);
+    await deleteDocTagsForKeys(db, [d.doc_key]);
+    await insertDocTags(db, [d]);
+  });
 }
 
 export async function upsertCloudDocs(docs: CloudDoc[]): Promise<void> {
   if (!docs.length) return;
   const db = await getDb();
-  const statement = await db.prepareAsync(`
-    INSERT OR REPLACE INTO cloud_docs
-    (msg_id, doc_key, owner_id, doc_id, title, size, ext, date, url, preview_url, text, tags_json, url_fetched_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  try {
-    await db.withTransactionAsync(async () => {
-      for (const d of docs) {
-        await statement.executeAsync(
-          d.msg_id,
-          d.doc_key,
-          d.owner_id,
-          d.doc_id,
-          d.title,
-          d.size,
-          d.ext,
-          d.date,
-          d.url,
-          d.preview_url,
-          d.text,
-          d.tags_json,
-          d.url_fetched_at,
-        );
-      }
-    });
-  } finally {
-    await statement.finalizeAsync();
-  }
+  await db.withTransactionAsync(async () => {
+    await insertCloudDocsBatch(db, docs);
+    // Теги обновляемых документов пересобираются из их tags_json.
+    await deleteDocTagsForKeys(
+      db,
+      docs.map((d) => d.doc_key),
+    );
+    await insertDocTags(db, docs);
+  });
 }
 
 export async function getMaxCloudMsgId(): Promise<number> {
@@ -413,6 +557,77 @@ export async function getCloudDocs(): Promise<CloudDoc[]> {
   return db.getAllAsync<CloudDoc>(
     "SELECT * FROM cloud_docs ORDER BY msg_id DESC",
   );
+}
+
+export async function getCloudDocsTotalCount(): Promise<number> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ cnt: number }>(
+    "SELECT COUNT(*) AS cnt FROM cloud_docs",
+  );
+  return Number(row?.cnt ?? 0);
+}
+
+/** Топ тегов по числу документов — считается в SQL, без чтения всех строк (P-04). */
+export async function getTopCloudTags(limit = 20): Promise<CloudTagCount[]> {
+  const db = await getDb();
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const rows = await db.getAllAsync<{ tag: string; count: number }>(
+    "SELECT tag, COUNT(*) AS count FROM doc_tags GROUP BY tag ORDER BY count DESC, tag ASC LIMIT ?",
+    safeLimit,
+  );
+  return rows.map((r) => ({ tag: r.tag, count: Number(r.count) }));
+}
+
+/** Экранирует спецсимволы LIKE, чтобы поиск по «%» и «_» был буквальным. */
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+/**
+ * Фильтрация, сортировка и подсчёт в SQL (P-04): приложение не держит в
+ * памяти все документы и не пересчитывает их на каждый символ поиска.
+ */
+export async function queryCloudDocs({
+  query = "",
+  tag = "",
+  sortMode = "newest",
+}: CloudDocsQuery = {}): Promise<CloudDocsQueryResult> {
+  const db = await getDb();
+  const where: string[] = [];
+  const params: SqlParam[] = [];
+
+  const q = query.trim().toLowerCase();
+  if (q) {
+    const like = `%${escapeLikePattern(q)}%`;
+    where.push("(title_lc LIKE ? ESCAPE '\\' OR text_lc LIKE ? ESCAPE '\\')");
+    params.push(like, like);
+  }
+  if (tag) {
+    where.push("doc_key IN (SELECT doc_key FROM doc_tags WHERE tag = ?)");
+    params.push(tag);
+  }
+  const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
+  const orderSql =
+    sortMode === "size"
+      ? "ORDER BY size DESC, msg_id DESC"
+      : sortMode === "name"
+        ? "ORDER BY title_lc ASC, msg_id DESC"
+        : "ORDER BY msg_id DESC";
+
+  const docs = await db.getAllAsync<CloudDoc>(
+    `SELECT * FROM cloud_docs${whereSql} ${orderSql}`,
+    params,
+  );
+  const agg = await db.getFirstAsync<{ cnt: number; total: number }>(
+    `SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total FROM cloud_docs${whereSql}`,
+    params,
+  );
+
+  return {
+    docs,
+    totalCount: Number(agg?.cnt ?? 0),
+    totalBytes: Number(agg?.total ?? 0),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -542,6 +757,7 @@ export async function removeCloudDocByDocKey(docKey: string): Promise<void> {
   const db = await getDb();
   await db.withTransactionAsync(async () => {
     await db.runAsync("DELETE FROM cloud_docs WHERE doc_key = ?", docKey);
+    await db.runAsync("DELETE FROM doc_tags WHERE doc_key = ?", docKey);
     // Документа в облаке больше нет — связь с локальным файлом недействительна.
     await db.runAsync("DELETE FROM local_cloud WHERE doc_key = ?", docKey);
   });
@@ -661,6 +877,7 @@ export async function clearCloudDocs(): Promise<void> {
   const db = await getDb();
   await db.withTransactionAsync(async () => {
     await db.runAsync("DELETE FROM cloud_docs");
+    await db.runAsync("DELETE FROM doc_tags");
     // Индекса облака нет — привязки local_cloud к нему тоже недействительны.
     await db.runAsync("DELETE FROM local_cloud");
   });

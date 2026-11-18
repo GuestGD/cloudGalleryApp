@@ -283,6 +283,37 @@ export function pickPreviewUrl(doc: any): string {
   return normalizeVkUrl(raw);
 }
 
+/**
+ * Максимальные width/height из preview документа (P-09): размеры для «Свойств»
+ * доступны сразу из синхронизации, без скачивания оригинала.
+ */
+export function pickDocDimensions(doc: any): {
+  width: number;
+  height: number;
+} {
+  let width = 0;
+  let height = 0;
+
+  const consider = (w: unknown, h: unknown) => {
+    const pw = Number(w ?? 0);
+    const ph = Number(h ?? 0);
+    if (!Number.isFinite(pw) || !Number.isFinite(ph)) return;
+    if (pw <= 0 || ph <= 0) return;
+    if (pw * ph > width * height) {
+      width = Math.round(pw);
+      height = Math.round(ph);
+    }
+  };
+
+  const sizes: any[] = doc?.preview?.photo?.sizes ?? [];
+  for (const size of sizes) consider(size?.width, size?.height);
+
+  const video = doc?.preview?.video;
+  if (video) consider(video?.width, video?.height);
+
+  return { width, height };
+}
+
 export function parseTags(text: string): string[] {
   const matches = text.match(/#[a-zA-Zа-яА-ЯёЁ0-9_]+/g);
   if (!matches) return [];
@@ -515,74 +546,166 @@ export function generateRandomId(): number {
 }
 
 export function docToCloudDoc(doc: any, msgId: number, text: string): CloudDoc {
+  const title = String(doc.title ?? `doc_${doc.id}`);
+  const body = String(text ?? "");
+  const dims = pickDocDimensions(doc);
   return {
     msg_id: msgId,
     doc_key: `doc${doc.owner_id}_${doc.id}`,
     owner_id: Number(doc.owner_id),
     doc_id: Number(doc.id),
-    title: doc.title ?? `doc_${doc.id}`,
+    title,
     size: Number(doc.size ?? 0),
     ext: String(doc.ext ?? "").toLowerCase(),
     date: Number(doc.date ?? Math.floor(Date.now() / 1000)),
     url: normalizeVkUrl(doc.url),
     preview_url: pickPreviewUrl(doc),
-    text,
-    tags_json: JSON.stringify(parseTags(text)),
+    text: body,
+    tags_json: JSON.stringify(parseTags(body)),
     url_fetched_at: Math.floor(Date.now() / 1000),
+    title_lc: title.toLowerCase(),
+    text_lc: body.toLowerCase(),
+    width: dims.width,
+    height: dims.height,
   };
+}
+
+export class SyncCancelledError extends Error {
+  constructor() {
+    super("Синхронизация отменена");
+    this.name = "SyncCancelledError";
+  }
+}
+
+/** Сколько вызовов messages.getHistory уходит в одном execute (VK разрешает до 25). */
+const HISTORY_EXECUTE_CALLS = 10;
+/** Размер страницы истории; 10 × 200 = до 2000 сообщений за 1 HTTP-запрос. */
+const HISTORY_PAGE_SIZE = 200;
+/** Пауза между HTTP-запросами, чтобы не ловить VK flood control. */
+const HISTORY_PAGE_DELAY_MS = 250;
+
+interface VkHistoryPage {
+  count?: number;
+  items?: any[];
+}
+
+/** Код execute: несколько независимых страниц истории одним запросом (P-05). */
+function buildHistoryExecuteCode(
+  peerId: number,
+  startOffset: number,
+  calls: number,
+): string {
+  const parts: string[] = [];
+  for (let i = 0; i < calls; i++) {
+    const offset = startOffset + i * HISTORY_PAGE_SIZE;
+    parts.push(
+      `API.messages.getHistory({"peer_id":${peerId},"count":${HISTORY_PAGE_SIZE},"offset":${offset}})`,
+    );
+  }
+  return `var r=[${parts.join(",")}];return r;`;
+}
+
+/**
+ * Читает одну пачку страниц истории: через execute, а при ошибке скрипта —
+ * одной обычной страницей messages.getHistory (P-05).
+ */
+async function fetchHistoryBatch(
+  token: string,
+  peerId: number,
+  offset: number,
+  calls: number,
+): Promise<VkHistoryPage[]> {
+  try {
+    const res = await vkCallWithRetry<any>(token, "execute", {
+      code: buildHistoryExecuteCode(peerId, offset, calls),
+    });
+    const pages: VkHistoryPage[] = Array.isArray(res) ? res : [res];
+    if (!pages.length) throw new Error("execute вернул пустой ответ");
+    return pages;
+  } catch (error) {
+    if (__DEV__) {
+      console.warn(
+        "VK execute недоступен, fallback на messages.getHistory:",
+        error,
+      );
+    }
+    const page = await vkCallWithRetry<VkHistoryPage>(
+      token,
+      "messages.getHistory",
+      { peer_id: peerId, count: HISTORY_PAGE_SIZE, offset },
+    );
+    return [page];
+  }
+}
+
+function collectDocsFromMessages(
+  items: any[],
+  map: Map<string, CloudDoc>,
+  stopAtMsgId = 0,
+): boolean {
+  let reachedStop = false;
+  for (const msg of items) {
+    if (stopAtMsgId > 0 && Number(msg?.id ?? 0) <= stopAtMsgId) {
+      reachedStop = true;
+      break;
+    }
+
+    const text: string = msg?.text ?? "";
+    for (const att of msg?.attachments ?? []) {
+      if (att?.type !== "doc" || !att.doc) continue;
+      const d = att.doc;
+      const docKey = `doc${d.owner_id}_${d.id}`;
+      if (map.has(docKey)) continue;
+      const base = docToCloudDoc(d, msg.id, text);
+      map.set(docKey, {
+        ...base,
+        // doc.date надёжнее даты сообщения, но и она бывает пустой.
+        date: Number(d.date ?? msg.date ?? base.date),
+      });
+    }
+  }
+  return reachedStop;
 }
 
 export async function syncCloudFromVk(
   token: string,
   peerId: number,
   onProgress?: (loaded: number, total: number) => void,
+  shouldStop?: () => boolean,
 ): Promise<CloudDoc[]> {
   const map = new Map<string, CloudDoc>();
   let offset = 0;
+  let total = Number.POSITIVE_INFINITY;
 
-  while (true) {
-    const res = await vkCallWithRetry<{ count: number; items: any[] }>(
-      token,
-      "messages.getHistory",
-      { peer_id: peerId, count: 200, offset },
-    );
+  while (offset < total) {
+    if (shouldStop?.()) throw new SyncCancelledError();
 
-    const items = res.items ?? [];
-    if (!items.length) break;
+    const remainingPages = Number.isFinite(total)
+      ? Math.max(1, Math.ceil((total - offset) / HISTORY_PAGE_SIZE))
+      : HISTORY_EXECUTE_CALLS;
+    const calls = Math.max(1, Math.min(HISTORY_EXECUTE_CALLS, remainingPages));
 
-    for (const msg of items) {
-      const text: string = msg.text ?? "";
-      const tags = parseTags(text);
-      const tagsJson = JSON.stringify(tags);
+    const pages = await fetchHistoryBatch(token, peerId, offset, calls);
+    if (shouldStop?.()) throw new SyncCancelledError();
 
-      for (const att of msg.attachments ?? []) {
-        if (att.type !== "doc" || !att.doc) continue;
-        const d = att.doc;
-        const docKey = `doc${d.owner_id}_${d.id}`;
-        if (!map.has(docKey)) {
-          map.set(docKey, {
-            msg_id: msg.id,
-            doc_key: docKey,
-            owner_id: d.owner_id,
-            doc_id: d.id,
-            title: d.title ?? `doc_${d.id}`,
-            size: Number(d.size ?? 0),
-            ext: String(d.ext ?? "").toLowerCase(),
-            date: Number(d.date ?? msg.date ?? 0),
-            url: normalizeVkUrl(d.url),
-            preview_url: pickPreviewUrl(d),
-            text,
-            tags_json: tagsJson,
-            url_fetched_at: Math.floor(Date.now() / 1000),
-          });
-        }
-      }
+    let added = 0;
+    for (const page of pages) {
+      const count = Number(page?.count ?? 0);
+      if (count > 0) total = Math.min(total, count);
+      const items = page?.items ?? [];
+      if (!items.length) continue;
+      added += items.length;
+      collectDocsFromMessages(items, map);
     }
 
-    offset += items.length;
-    onProgress?.(Math.min(offset, res.count), res.count);
-    if (offset >= res.count) break;
-    await new Promise((r) => setTimeout(r, 250));
+    if (!added) break;
+    offset += added;
+    onProgress?.(
+      Math.min(offset, Number.isFinite(total) ? total : offset),
+      Number.isFinite(total) ? total : offset,
+    );
+    if (offset >= total) break;
+    await new Promise((r) => setTimeout(r, HISTORY_PAGE_DELAY_MS));
   }
 
   return Array.from(map.values());
@@ -598,43 +721,30 @@ export async function syncCloudIncrementalFromVk(
   peerId: number,
   sinceMsgId: number,
   onProgress?: (loaded: number, total: number) => void,
+  shouldStop?: () => boolean,
 ): Promise<CloudDoc[]> {
   const map = new Map<string, CloudDoc>();
   let offset = 0;
-  let stop = false;
 
-  while (!stop) {
-    const res = await vkCallWithRetry<{ count: number; items: any[] }>(
+  while (true) {
+    if (shouldStop?.()) throw new SyncCancelledError();
+
+    const res = await vkCallWithRetry<VkHistoryPage>(
       token,
       "messages.getHistory",
-      { peer_id: peerId, count: 200, offset },
+      { peer_id: peerId, count: HISTORY_PAGE_SIZE, offset },
     );
+    if (shouldStop?.()) throw new SyncCancelledError();
 
     const items = res.items ?? [];
     if (!items.length) break;
 
-    for (const msg of items) {
-      if (msg.id <= sinceMsgId) {
-        stop = true;
-        break;
-      }
-
-      const text: string = msg.text ?? "";
-
-      for (const att of msg.attachments ?? []) {
-        if (att.type !== "doc" || !att.doc) continue;
-        const d = att.doc;
-        const docKey = `doc${d.owner_id}_${d.id}`;
-        if (!map.has(docKey)) {
-          map.set(docKey, docToCloudDoc(d, msg.id, text));
-        }
-      }
-    }
+    if (collectDocsFromMessages(items, map, sinceMsgId)) break;
 
     offset += items.length;
-    onProgress?.(Math.min(offset, res.count), res.count);
-    if (offset >= res.count) break;
-    await new Promise((r) => setTimeout(r, 250));
+    onProgress?.(Math.min(offset, Number(res.count ?? 0)), Number(res.count ?? 0));
+    if (offset >= Number(res.count ?? 0)) break;
+    await new Promise((r) => setTimeout(r, HISTORY_PAGE_DELAY_MS));
   }
 
   return Array.from(map.values());

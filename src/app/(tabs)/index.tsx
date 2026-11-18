@@ -160,6 +160,47 @@ async function statFileInfo(
 }
 
 /**
+ * Размер и mtime из синхронных свойств File (P-06): мост вызывается один раз
+ * на файл вместо полноценного async getInfoAsync на каждый файл.
+ * null — если установленная версия expo-file-system таких свойств не даёт.
+ */
+function readFileStatSync(
+  file: File,
+): { size: number; mtimeSec: number } | null {
+  const size = (file as unknown as { size?: unknown }).size;
+  const rawMtime =
+    (file as unknown as { modificationTime?: unknown }).modificationTime ??
+    (file as unknown as { lastModified?: unknown }).lastModified;
+  if (typeof size !== "number" || typeof rawMtime !== "number") return null;
+  if (!Number.isFinite(rawMtime) || rawMtime <= 0) return null;
+  const mtimeSec =
+    rawMtime > 1e12 ? Math.floor(rawMtime / 1000) : Math.floor(rawMtime);
+  return { size: Math.max(0, size), mtimeSec };
+}
+
+/** Максимум папок в LRU-кэше сканирования (P-07). */
+const MAX_FOLDER_CACHE = 8;
+
+function folderCacheGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  // Касание ключа делает его самым свежим.
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+
+function folderCacheSet<K, V>(cache: Map<K, V>, key: K, value: V): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > MAX_FOLDER_CACHE) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
+}
+
+/**
  * Файл действительно выгружен, только если есть запись local_cloud для
  * ЭТОГО файла (uri + размер + mtime). Совпадение имени и размера с облачным
  * документом ничего не доказывает (B-01).
@@ -362,12 +403,12 @@ export default function DeviceTabScreen() {
       const items = dir.list();
       const basePath = targetPath.replace(/\/+$/, "");
       const nextDirs: DirEntry[] = [];
-      const candidates: Array<{
+      const candidates: {
         name: string;
         path: string;
         uri: string;
         ext: string;
-      }> = [];
+      }[] = [];
 
       for (const item of items) {
         if (isStale()) return;
@@ -394,8 +435,9 @@ export default function DeviceTabScreen() {
       setDirs(nextDirs);
       setHasAccess(true);
 
-      // Размер и дату изменения берём асинхронно через getInfoAsync батчами,
-      // чтобы не блокировать поток синхронными stat() на сотнях файлов.
+      // Размер и дату изменения берём синхронно из File (P-06): это один
+      // вызов моста на файл вместо async getInfoAsync. getInfoAsync остаётся
+      // только как fallback, если нужных свойств в сборке нет.
       const nextMedia: MediaEntry[] = [];
       await runPool(
         candidates,
@@ -403,6 +445,23 @@ export default function DeviceTabScreen() {
         async (c) => {
           if (isStale()) return;
           try {
+            const file = new File(c.uri);
+            if (!file.exists) return;
+
+            const syncStat = readFileStatSync(file);
+            if (syncStat) {
+              nextMedia.push({
+                name: c.name,
+                path: c.path,
+                uri: c.uri,
+                ext: c.ext,
+                size: syncStat.size,
+                mtimeSec: syncStat.mtimeSec,
+                isVideo: VIDEO_EXTS.has(c.ext),
+              });
+              return;
+            }
+
             const info = await LegacyFS.getInfoAsync(c.uri);
             if (isStale()) return;
             if (!info.exists) return;
@@ -414,18 +473,19 @@ export default function DeviceTabScreen() {
               path: c.path,
               uri: c.uri,
               ext: c.ext,
-              size: info.size,
+              size: Number(info.size ?? 0),
               mtimeSec,
               isVideo: VIDEO_EXTS.has(c.ext),
             });
           } catch {}
         },
-        () => scanIdRef.current !== myScanId,
+        // Остановка пула — по тому же признаку устаревания скана (P-16).
+        () => isStale(),
       );
 
       if (isStale()) return;
       setMedia(nextMedia);
-      scanCacheRef.current.set(targetPath, {
+      folderCacheSet(scanCacheRef.current, targetPath, {
         dirs: nextDirs,
         media: nextMedia,
       });
@@ -464,7 +524,7 @@ export default function DeviceTabScreen() {
         }
 
         const cached = !forceRescan
-          ? scanCacheRef.current.get(targetPath)
+          ? folderCacheGet(scanCacheRef.current, targetPath)
           : undefined;
         if (cached) {
           // Stale-while-revalidate: мгновенно показываем кэш,
@@ -496,7 +556,7 @@ export default function DeviceTabScreen() {
         setLoadingFolder(false);
       }
     },
-    [],
+    [scanFolder],
   );
 
   useFocusEffect(
@@ -588,13 +648,35 @@ export default function DeviceTabScreen() {
     return list.sort((a, b) => a.name.localeCompare(b.name));
   }, [media, sortMode]);
 
+  // Производные списки считаются один раз на изменение выделения (P-14).
+  const selectedBytes = useMemo(
+    () =>
+      sortedMedia
+        .filter((m) => selected.has(m.uri))
+        .reduce((acc, m) => acc + m.size, 0),
+    [sortedMedia, selected],
+  );
+
+  const selectedMedia = useMemo(
+    () => sortedMedia.filter((m) => selected.has(m.uri)),
+    [sortedMedia, selected],
+  );
+  const toUpload = useMemo(
+    () => selectedMedia.filter((m) => !isUploadedLocally(uploadedLocal, m)),
+    [selectedMedia, uploadedLocal],
+  );
+  const toDeleteLocal = useMemo(
+    () => selectedMedia.filter((m) => isUploadedLocally(uploadedLocal, m)),
+    [selectedMedia, uploadedLocal],
+  );
+
   const cycleSort = () => {
     setSortMode((p) =>
       p === "size" ? "newest" : p === "newest" ? "name" : "size",
     );
   };
 
-  const toggleItem = (uri: string) => {
+  const toggleItem = useCallback((uri: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(uri)) next.delete(uri);
@@ -602,7 +684,7 @@ export default function DeviceTabScreen() {
       if (next.size === 0) setSelectMode(false);
       return next;
     });
-  };
+  }, []);
 
   const selectTop10NotInCloud = () => {
     const bySize = [...media]
@@ -617,20 +699,23 @@ export default function DeviceTabScreen() {
     setSelected(new Set(bySize.map((x) => x.uri)));
   };
 
-  const openMediaViewer = (index: number) => {
-    setViewerSession(
-      sortedMedia.map((m) => ({
-        url: m.uri,
-        title: m.name,
-        ext: m.ext,
-        size: m.size,
-        isLocal: true,
-        filePath: m.path,
-      })),
-      index,
-    );
-    router.push("/viewer");
-  };
+  const openMediaViewer = useCallback(
+    (index: number) => {
+      setViewerSession(
+        sortedMedia.map((m) => ({
+          url: m.uri,
+          title: m.name,
+          ext: m.ext,
+          size: m.size,
+          isLocal: true,
+          filePath: m.path,
+        })),
+        index,
+      );
+      router.push("/viewer");
+    },
+    [router, sortedMedia],
+  );
 
   const handleStopUpload = () => {
     stopUploadRef.current = true;
@@ -1036,26 +1121,105 @@ export default function DeviceTabScreen() {
     );
   };
 
-  const selectedBytes = useMemo(
-    () =>
-      sortedMedia
-        .filter((m) => selected.has(m.uri))
-        .reduce((acc, m) => acc + m.size, 0),
-    [sortedMedia, selected],
-  );
-
-  const selectedMedia = sortedMedia.filter((m) => selected.has(m.uri));
-  const toUpload = selectedMedia.filter(
-    (m) => !isUploadedLocally(uploadedLocal, m),
-  );
-  const toDeleteLocal = selectedMedia.filter((m) =>
-    isUploadedLocally(uploadedLocal, m),
-  );
-
   const relPath =
     currentPath === ROOT_PATH
       ? "Внутренняя память"
       : currentPath.replace(ROOT_PATH, "");
+
+  // Стабильные пропсы FlashList v2: мемоизация extraData/строк/заголовка (P-11).
+  const listExtraData = useMemo(
+    () => ({ selectMode, selected, uploadedLocal }),
+    [selectMode, selected, uploadedLocal],
+  );
+
+  const listHeader = useMemo(
+    () =>
+      dirs.length > 0 ? (
+        <View style={styles.dirsWrap}>
+          {dirs.map((d) => (
+            <Pressable
+              key={d.path}
+              style={styles.dirRow}
+              onPress={() => navigateTo(d.path)}
+            >
+              <Ionicons name="folder" size={20} color="#e8b84b" />
+              <Text style={styles.dirName} numberOfLines={1}>
+                {d.name}
+              </Text>
+              <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
+            </Pressable>
+          ))}
+        </View>
+      ) : null,
+    [dirs, navigateTo],
+  );
+
+  const renderMediaItem = useCallback(
+    ({ item, index }: { item: MediaEntry; index: number }) => {
+      const isSelected = selected.has(item.uri);
+      const inCloud = isUploadedLocally(uploadedLocal, item);
+      return (
+        <Pressable
+          style={{ width: itemSize, height: itemSize, padding: 1.5 }}
+          onPress={() => {
+            if (selectMode) toggleItem(item.uri);
+            else openMediaViewer(index);
+          }}
+          onLongPress={() => {
+            setSelectMode(true);
+            toggleItem(item.uri);
+          }}
+        >
+          <View style={[styles.tile, isSelected && styles.tileSelected]}>
+            {item.isVideo ? (
+              <View style={styles.videoPlaceholder}>
+                <Ionicons name="videocam" size={28} color="#6f86a6" />
+                <Text style={styles.videoName} numberOfLines={2}>
+                  {item.name}
+                </Text>
+              </View>
+            ) : (
+              <Image
+                source={{ uri: item.uri }}
+                recyclingKey={item.uri}
+                cachePolicy="memory-disk"
+                style={styles.thumb}
+                contentFit="cover"
+              />
+            )}
+            {inCloud ? (
+              <View style={styles.cloudMark}>
+                <Ionicons name="cloud-done" size={13} color="#fff" />
+              </View>
+            ) : null}
+            {selectMode ? (
+              <View
+                style={[styles.checkMark, isSelected && styles.checkMarkActive]}
+              >
+                {isSelected ? (
+                  <Ionicons name="checkmark" size={14} color="#fff" />
+                ) : null}
+              </View>
+            ) : null}
+            <View style={styles.badge}>
+              <Text style={styles.badgeText}>
+                {item.isVideo ? "▶ " : ""}
+                {formatBytes(item.size)}
+              </Text>
+            </View>
+          </View>
+        </Pressable>
+      );
+    },
+    [
+      itemSize,
+      openMediaViewer,
+      selectMode,
+      selected,
+      toggleItem,
+      uploadedLocal,
+    ],
+  );
 
   return (
     <View style={styles.root}>
@@ -1136,85 +1300,9 @@ export default function DeviceTabScreen() {
             : styles.listContent
         }
         keyExtractor={(item) => item.uri}
-        extraData={{ selectMode, selected, uploadedLocal }}
-        ListHeaderComponent={
-          dirs.length > 0 ? (
-            <View style={styles.dirsWrap}>
-              {dirs.map((d) => (
-                <Pressable
-                  key={d.path}
-                  style={styles.dirRow}
-                  onPress={() => navigateTo(d.path)}
-                >
-                  <Ionicons name="folder" size={20} color="#e8b84b" />
-                  <Text style={styles.dirName} numberOfLines={1}>
-                    {d.name}
-                  </Text>
-                  <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
-                </Pressable>
-              ))}
-            </View>
-          ) : null
-        }
-        renderItem={({ item, index }) => {
-          const isSelected = selected.has(item.uri);
-          const inCloud = isUploadedLocally(uploadedLocal, item);
-          return (
-            <Pressable
-              style={{ width: itemSize, height: itemSize, padding: 1.5 }}
-              onPress={() => {
-                if (selectMode) toggleItem(item.uri);
-                else openMediaViewer(index);
-              }}
-              onLongPress={() => {
-                setSelectMode(true);
-                toggleItem(item.uri);
-              }}
-            >
-              <View style={[styles.tile, isSelected && styles.tileSelected]}>
-                {item.isVideo ? (
-                  <View style={styles.videoPlaceholder}>
-                    <Ionicons name="videocam" size={28} color="#6f86a6" />
-                    <Text style={styles.videoName} numberOfLines={2}>
-                      {item.name}
-                    </Text>
-                  </View>
-                ) : (
-                  <Image
-                    source={{ uri: item.uri }}
-                    recyclingKey={item.uri}
-                    cachePolicy="memory-disk"
-                    style={styles.thumb}
-                    contentFit="cover"
-                  />
-                )}
-                {inCloud ? (
-                  <View style={styles.cloudMark}>
-                    <Ionicons name="cloud-done" size={13} color="#fff" />
-                  </View>
-                ) : null}
-                {selectMode ? (
-                  <View
-                    style={[
-                      styles.checkMark,
-                      isSelected && styles.checkMarkActive,
-                    ]}
-                  >
-                    {isSelected ? (
-                      <Ionicons name="checkmark" size={14} color="#fff" />
-                    ) : null}
-                  </View>
-                ) : null}
-                <View style={styles.badge}>
-                  <Text style={styles.badgeText}>
-                    {item.isVideo ? "▶ " : ""}
-                    {formatBytes(item.size)}
-                  </Text>
-                </View>
-              </View>
-            </Pressable>
-          );
-        }}
+        extraData={listExtraData}
+        ListHeaderComponent={listHeader}
+        renderItem={renderMediaItem}
         ListEmptyComponent={
           !loadingFolder && dirs.length === 0 ? (
             <Text style={styles.empty}>В этой папке нет фото и видео.</Text>

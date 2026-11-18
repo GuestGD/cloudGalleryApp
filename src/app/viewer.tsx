@@ -98,7 +98,11 @@ function ZoomableImage({
             scheduleOnRN(onZoomChange, true);
           }
         }),
-    [onZoomChange, savedScale, savedTx, savedTy, scale, tx, ty],
+    // Shared values из useSharedValue стабильны между рендерами, поэтому
+    // в зависимостях их не держим: мутировать их внутри жеста безопасно,
+    // а линтер React Compiler иначе считает это изменением аргумента хука.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onZoomChange],
   );
 
   const pinch = useMemo(
@@ -125,7 +129,9 @@ function ZoomableImage({
             scheduleOnRN(onZoomChange, true);
           }
         }),
-    [onZoomChange, savedScale, savedTx, savedTy, scale, tx, ty],
+    // Те же стабильные shared values — см. комментарий выше.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onZoomChange],
   );
 
   const pan = useMemo(
@@ -142,7 +148,9 @@ function ZoomableImage({
           savedTx.value = tx.value;
           savedTy.value = ty.value;
         }),
-    [height, isZoomed, savedTx, savedTy, scale, tx, ty, width],
+    // Те же стабильные shared values — см. комментарий выше.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [height, isZoomed, width],
   );
 
   const composed = useMemo(
@@ -167,30 +175,24 @@ function ZoomableImage({
   );
 }
 
-function VideoSlide({
+/**
+ * Активный видеослайд (P-15): нативный плеер создаётся только для него.
+ * Неактивные слайды вообще не монтируют VideoView, поэтому в памяти
+ * не держится до 3 декодеров одновременно (windowSize={3}).
+ */
+function ActiveVideoSlide({
   uri,
   width,
   height,
-  isActive,
 }: {
   uri: string;
   width: number;
   height: number;
-  isActive: boolean;
 }) {
-  const player = useVideoPlayer(isActive ? uri : null, (p) => {
+  const player = useVideoPlayer(uri, (p) => {
     p.loop = false;
+    p.play();
   });
-
-  useEffect(() => {
-    if (isActive) {
-      player.replace(uri);
-      player.play();
-    } else {
-      player.pause();
-      player.replace(null);
-    }
-  }, [isActive, player, uri]);
 
   return (
     <View style={{ width, height }}>
@@ -202,6 +204,28 @@ function VideoSlide({
       />
     </View>
   );
+}
+
+function VideoSlide({
+  uri,
+  width,
+  height,
+  isActive,
+}: {
+  uri: string;
+  width: number;
+  height: number;
+  isActive: boolean;
+}) {
+  if (!isActive) {
+    return (
+      <View style={[styles.center, { width, height }]}>
+        <Ionicons name="videocam" size={44} color="#4a5568" />
+      </View>
+    );
+  }
+
+  return <ActiveVideoSlide uri={uri} width={width} height={height} />;
 }
 
 export default function ViewerScreen() {
@@ -228,18 +252,25 @@ export default function ViewerScreen() {
   const current = items[activeIndex];
 
   useEffect(() => {
-    if (!current || current.isLocal || !current.docKey) {
-      setIsDownloaded(false);
-      return;
-    }
     let cancelled = false;
-    isDocDownloaded(current.docKey)
-      .then((ok) => {
-        if (!cancelled) setIsDownloaded(ok);
-      })
-      .catch(() => {
+
+    const syncDownloadedFlag = async () => {
+      if (!current || current.isLocal || !current.docKey) {
         if (!cancelled) setIsDownloaded(false);
-      });
+        return;
+      }
+      let downloaded = false;
+      try {
+        downloaded = await isDocDownloaded(current.docKey);
+      } catch {
+        downloaded = false;
+      }
+      if (!cancelled) setIsDownloaded(downloaded);
+    };
+
+    // Проверка асинхронная, поэтому setState не вызывается синхронно в эффекте.
+    void syncDownloadedFlag();
+
     return () => {
       cancelled = true;
     };
@@ -249,6 +280,10 @@ export default function ViewerScreen() {
     if (!current || !showInfo) return;
     const isImage = !VIDEO_EXTS.has((current.ext ?? "").toLowerCase());
     if (!isImage) return;
+    // Размеры уже известны из preview VK — оригинал не скачиваем (P-09).
+    if ((current.width ?? 0) > 0 && (current.height ?? 0) > 0) return;
+    // Для удалённых файлов вообще не тянем оригинал только ради размеров.
+    if (!current.isLocal) return;
     const url = current.url;
     let cancelled = false;
     Image.loadAsync(url)
@@ -445,8 +480,13 @@ export default function ViewerScreen() {
   }
 
   const isVideoFile = VIDEO_EXTS.has((current.ext ?? "").toLowerCase());
+  const knownCloudDimensions =
+    (current.width ?? 0) > 0 && (current.height ?? 0) > 0
+      ? { width: current.width ?? 0, height: current.height ?? 0 }
+      : null;
   const mediaDimensions =
-    mediaInfo && mediaInfo.url === current.url ? mediaInfo : null;
+    knownCloudDimensions ??
+    (mediaInfo && mediaInfo.url === current.url ? mediaInfo : null);
 
   return (
     <View style={styles.root}>
@@ -625,7 +665,7 @@ export default function ViewerScreen() {
               </Text>
             </View>
 
-            {!isVideoFile && mediaDimensions ? (
+            {mediaDimensions ? (
               <View style={styles.modalRow}>
                 <Text style={styles.modalLabel}>Разрешение</Text>
                 <Text style={styles.modalValue}>

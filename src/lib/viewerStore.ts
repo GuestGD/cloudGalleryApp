@@ -9,6 +9,9 @@ export interface ViewerItem {
   text?: string;
   isLocal?: boolean;
   filePath?: string;
+  /** Размеры из preview VK: показываются в «Свойствах» без скачивания (P-09). */
+  width?: number;
+  height?: number;
 }
 
 let currentItems: ViewerItem[] = [];

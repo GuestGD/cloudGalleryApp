@@ -2,7 +2,13 @@ import { Ionicons } from "@expo/vector-icons";
 import { FlashList } from "@shopify/flash-list";
 import { Image } from "expo-image";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -17,13 +23,17 @@ import {
 } from "react-native";
 import {
   CloudDoc,
-  getCloudDocs,
+  getCloudDocsTotalCount,
   getMaxCloudMsgId,
   getStaleCloudDocs,
+  getTopCloudTags,
   loadSettings,
+  queryCloudDocs,
   replaceCloudDocs,
   updateCloudDocUrls,
   upsertCloudDocs,
+  type CloudDocsSortMode,
+  type CloudTagCount,
 } from "../../lib/db";
 import {
   deleteDownloaded,
@@ -39,21 +49,22 @@ import {
   refreshDocUrlsForMessages,
   syncCloudFromVk,
   syncCloudIncrementalFromVk,
+  SyncCancelledError,
 } from "../../lib/vk";
 
-type SortMode = "newest" | "size" | "name";
+type SortMode = CloudDocsSortMode;
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
-const PHOTO_EXTS = new Set([
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "heic",
-  "heif",
-  "gif",
-]);
+const TAGS_LIMIT = 20;
+/** Задержка поиска: SQL-запрос не выполняется на каждый символ (P-04). */
+const SEARCH_DEBOUNCE_MS = 250;
 
-function CloudTile({
+/**
+ * Ячейка сетки облака (P-08): миниатюра — только preview_url. Полный оригинал
+ * (item.url) никогда не грузится ради превью. Ошибка запоминается по doc_key,
+ * поэтому переиспользованная ячейка с другим документом показывает превью
+ * снова — без useEffect и setState в нём.
+ */
+const CloudTile = React.memo(function CloudTile({
   item,
   itemSize,
   selectMode,
@@ -71,17 +82,9 @@ function CloudTile({
   onLongPress: () => void;
 }) {
   const isVideo = VIDEO_EXTS.has(item.ext);
-  const isPhoto = PHOTO_EXTS.has(item.ext);
-
-  const [step, setStep] = useState<0 | 1 | 2>(() =>
-    item.preview_url ? 0 : isPhoto && item.url ? 1 : 2,
-  );
-
-  useEffect(() => {
-    setStep(item.preview_url ? 0 : isPhoto && item.url ? 1 : 2);
-  }, [item.doc_key, item.preview_url, item.url, isPhoto]);
-
-  const activeUri = step === 0 ? item.preview_url : step === 1 ? item.url : "";
+  const [failedDocKey, setFailedDocKey] = useState<string | null>(null);
+  const previewUri =
+    item.preview_url && failedDocKey !== item.doc_key ? item.preview_url : "";
 
   return (
     <Pressable
@@ -90,21 +93,15 @@ function CloudTile({
       onLongPress={onLongPress}
     >
       <View style={[styles.tile, isSelected && styles.tileSelected]}>
-        {activeUri ? (
+        {previewUri ? (
           <Image
-            source={{ uri: activeUri }}
-            recyclingKey={`${item.doc_key}_${step}`}
+            source={{ uri: previewUri }}
+            recyclingKey={item.doc_key}
             cachePolicy="memory-disk"
             transition={120}
             style={styles.thumb}
             contentFit="cover"
-            onError={() => {
-              if (step === 0 && isPhoto && item.url) {
-                setStep(1);
-              } else {
-                setStep(2);
-              }
-            }}
+            onError={() => setFailedDocKey(item.doc_key)}
           />
         ) : (
           <View style={styles.placeholder}>
@@ -144,7 +141,7 @@ function CloudTile({
       </View>
     </Pressable>
   );
-}
+});
 
 export default function CloudScreen() {
   const router = useRouter();
@@ -152,14 +149,22 @@ export default function CloudScreen() {
   const itemSize = Math.floor((width - 8) / 3);
 
   const [docs, setDocs] = useState<CloudDoc[]>([]);
+  const [allCount, setAllCount] = useState(0);
+  const [tagCounts, setTagCounts] = useState<CloudTagCount[]>([]);
+  const [filteredBytes, setFilteredBytes] = useState(0);
   const [downloadedKeys, setDownloadedKeys] = useState<Set<string>>(
     new Set(),
   );
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string>("all");
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [syncing, setSyncing] = useState(false);
   const [progressText, setProgressText] = useState("");
+  // Счётчик перезагрузки: меняется после синхронизации/возврата на экран.
+  const [reloadToken, setReloadToken] = useState(0);
+  // Отмена полной/инкрементальной синхронизации кнопкой «Стоп» (P-05).
+  const syncCancelRef = useRef(false);
 
   const [selectMode, setSelectMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
@@ -192,11 +197,20 @@ export default function CloudScreen() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      // Отменяем пакетную операцию и таймер баннера при уходе с экрана (B-27).
+      // Отменяем пакетную операцию, синхронизацию и таймер баннера (B-27).
       cancelBatchRef.current = true;
+      syncCancelRef.current = true;
       clearBannerTimer();
     };
   }, [clearBannerTimer]);
+
+  // Debounce поиска: SQL-запрос уходит только после паузы в наборе (P-04).
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(query);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query]);
 
   const showBanner = useCallback(
     (text: string) => {
@@ -213,14 +227,41 @@ export default function CloudScreen() {
   );
 
   const loadLocal = useCallback(async () => {
-    const [rows, dlSet] = await Promise.all([
-      getCloudDocs(),
-      getDownloadedDocKeys(),
-    ]);
+    const dlSet = await getDownloadedDocKeys();
     if (!mountedRef.current) return;
-    setDocs(rows);
     setDownloadedKeys(dlSet);
+    // Сами документы перечитываются эффектом ниже: фильтр и сортировка в SQL.
+    setReloadToken((prev) => prev + 1);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [res, tags, total] = await Promise.all([
+          queryCloudDocs({
+            query: debouncedQuery,
+            tag: activeTag === "all" ? "" : activeTag,
+            sortMode,
+          }),
+          getTopCloudTags(TAGS_LIMIT),
+          getCloudDocsTotalCount(),
+        ]);
+        if (cancelled || !mountedRef.current) return;
+        setDocs(res.docs);
+        setFilteredBytes(res.totalBytes);
+        setTagCounts(tags);
+        setAllCount(total);
+      } catch (error) {
+        if (__DEV__) {
+          console.warn("queryCloudDocs failed:", error);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [debouncedQuery, activeTag, sortMode, reloadToken]);
 
   useFocusEffect(
     useCallback(() => {
@@ -295,6 +336,7 @@ export default function CloudScreen() {
       );
       return;
     }
+    syncCancelRef.current = false;
     setSyncing(true);
     setProgressText("Загрузка...");
     try {
@@ -308,6 +350,7 @@ export default function CloudScreen() {
           (loaded, total) => {
             if (mountedRef.current) setProgressText(`${loaded} / ${total}`);
           },
+          () => syncCancelRef.current || !mountedRef.current,
         );
         await upsertCloudDocs(fresh);
         if (fresh.length) {
@@ -323,6 +366,7 @@ export default function CloudScreen() {
           (loaded, total) => {
             if (mountedRef.current) setProgressText(`${loaded} / ${total}`);
           },
+          () => syncCancelRef.current || !mountedRef.current,
         );
         await replaceCloudDocs(fresh);
         showBanner(`Синхронизировано: ${fresh.length} файлов`);
@@ -332,7 +376,11 @@ export default function CloudScreen() {
       await refreshStaleUrls(s.vkToken, Number(s.peerId));
       await loadLocal();
     } catch (e: any) {
-      if (mountedRef.current) {
+      if (!mountedRef.current) return;
+      if (e instanceof SyncCancelledError) {
+        // Отмена: cloud_docs не перезаписываем, просто сообщаем пользователю.
+        showBanner("Синхронизация отменена");
+      } else {
         Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
       }
     } finally {
@@ -368,6 +416,7 @@ export default function CloudScreen() {
     });
     if (!confirmed) return;
 
+    syncCancelRef.current = false;
     setSyncing(true);
     setProgressText("Загрузка...");
     try {
@@ -377,12 +426,17 @@ export default function CloudScreen() {
         (loaded, total) => {
           if (mountedRef.current) setProgressText(`${loaded} / ${total}`);
         },
+        () => syncCancelRef.current || !mountedRef.current,
       );
       await replaceCloudDocs(fresh);
       showBanner(`Полная синхронизация: ${fresh.length} файлов`);
       await loadLocal();
     } catch (e: any) {
-      if (mountedRef.current) {
+      if (!mountedRef.current) return;
+      if (e instanceof SyncCancelledError) {
+        // Отмена: существующий cloud_docs остаётся нетронутым.
+        showBanner("Синхронизация отменена");
+      } else {
         Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
       }
     } finally {
@@ -393,58 +447,17 @@ export default function CloudScreen() {
     }
   };
 
-  const availableTags = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (let i = 0; i < docs.length; i++) {
-      const raw = docs[i].tags_json;
-      if (!raw || raw === "[]") continue;
-      try {
-        const tags: string[] = JSON.parse(raw);
-        for (let j = 0; j < tags.length; j++) {
-          const t = tags[j];
-          counts.set(t, (counts.get(t) ?? 0) + 1);
-        }
-      } catch {}
-    }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 20)
-      .map(([tag, count]) => ({ tag, count }));
-  }, [docs]);
+  const handleStopSync = () => {
+    syncCancelRef.current = true;
+    if (mountedRef.current) setProgressText("Остановка...");
+  };
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const list = docs.filter((d) => {
-      if (
-        q &&
-        !d.title.toLowerCase().includes(q) &&
-        !d.text.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      if (activeTag !== "all") {
-        if (!d.tags_json.includes('"' + activeTag + '"')) return false;
-      }
-      return true;
-    });
-
-    if (sortMode === "size") {
-      return [...list].sort((a, b) => b.size - a.size);
-    }
-    if (sortMode === "name") {
-      return [...list].sort((a, b) => a.title.localeCompare(b.title));
-    }
-    return list;
-  }, [docs, query, activeTag, sortMode]);
-
-  const totalBytes = useMemo(
-    () => filtered.reduce((acc, d) => acc + d.size, 0),
-    [filtered],
-  );
+  // Теги и документы уже отфильтрованы/посчитаны в SQL (P-04).
+  const availableTags = tagCounts;
 
   const selectedItems = useMemo(
-    () => filtered.filter((d) => selectedKeys.has(d.doc_key)),
-    [filtered, selectedKeys],
+    () => docs.filter((d) => selectedKeys.has(d.doc_key)),
+    [docs, selectedKeys],
   );
 
   const { toDownload, toDeleteLocal, selectedBytes } = useMemo(() => {
@@ -466,7 +479,7 @@ export default function CloudScreen() {
     );
   };
 
-  const toggleKey = (docKey: string) => {
+  const toggleKey = useCallback((docKey: string) => {
     setSelectedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(docKey)) next.delete(docKey);
@@ -474,7 +487,7 @@ export default function CloudScreen() {
       if (next.size === 0) setSelectMode(false);
       return next;
     });
-  };
+  }, []);
 
   const toggleSelectMode = () => {
     // Во время пакетной операции выделение не меняем (B-11).
@@ -488,27 +501,33 @@ export default function CloudScreen() {
   };
 
   const selectAllFiltered = () => {
-    if (busyBatch || !filtered.length) return;
+    if (busyBatch || !docs.length) return;
     setSelectMode(true);
-    setSelectedKeys(new Set(filtered.map((d) => d.doc_key)));
+    setSelectedKeys(new Set(docs.map((d) => d.doc_key)));
   };
 
-  const openViewer = (index: number) => {
-    setViewerSession(
-      filtered.map((d) => ({
-        // Старые записи в SQLite могли сохранить http:// (B-15).
-        url: normalizeVkUrl(d.url),
-        title: d.title,
-        ext: d.ext,
-        size: d.size,
-        msgId: d.msg_id,
-        docKey: d.doc_key,
-        text: d.text,
-      })),
-      index,
-    );
-    router.push("/viewer");
-  };
+  const openViewer = useCallback(
+    (index: number) => {
+      setViewerSession(
+        docs.map((d) => ({
+          // Старые записи в SQLite могли сохранить http:// (B-15).
+          url: normalizeVkUrl(d.url),
+          title: d.title,
+          ext: d.ext,
+          size: d.size,
+          msgId: d.msg_id,
+          docKey: d.doc_key,
+          text: d.text,
+          // Размеры для «Свойств» без скачивания оригинала (P-09).
+          width: d.width,
+          height: d.height,
+        })),
+        index,
+      );
+      router.push("/viewer");
+    },
+    [docs, router],
+  );
 
   const handleStopBatch = async () => {
     cancelBatchRef.current = true;
@@ -687,6 +706,48 @@ export default function CloudScreen() {
     );
   };
 
+  const listExtraData = useMemo(
+    () => ({ selectMode, selectedKeys, downloadedKeys, busyBatch }),
+    [selectMode, selectedKeys, downloadedKeys, busyBatch],
+  );
+
+  const renderCloudItem = useCallback(
+    ({ item, index }: { item: CloudDoc; index: number }) => {
+      const isSelected = selectedKeys.has(item.doc_key);
+      const isOnDevice = downloadedKeys.has(item.doc_key);
+
+      return (
+        <CloudTile
+          item={item}
+          itemSize={itemSize}
+          selectMode={selectMode}
+          isSelected={isSelected}
+          isOnDevice={isOnDevice}
+          onPress={() => {
+            // Пока идёт пакетная операция, выделение заблокировано (B-11).
+            if (busyBatch) return;
+            if (selectMode) toggleKey(item.doc_key);
+            else openViewer(index);
+          }}
+          onLongPress={() => {
+            if (busyBatch) return;
+            setSelectMode(true);
+            toggleKey(item.doc_key);
+          }}
+        />
+      );
+    },
+    [
+      busyBatch,
+      downloadedKeys,
+      itemSize,
+      openViewer,
+      selectMode,
+      selectedKeys,
+      toggleKey,
+    ],
+  );
+
   return (
     <View style={styles.root}>
       <View style={styles.topBar}>
@@ -734,6 +795,11 @@ export default function CloudScreen() {
             <Ionicons name="refresh" size={18} color="#fff" />
           )}
         </Pressable>
+        {syncing ? (
+          <Pressable style={styles.stopBtn} onPress={handleStopSync}>
+            <Text style={styles.stopTxt}>Стоп</Text>
+          </Pressable>
+        ) : null}
       </View>
 
       <ScrollView
@@ -746,7 +812,7 @@ export default function CloudScreen() {
           style={[styles.chip, activeTag === "all" && styles.chipActive]}
           onPress={() => setActiveTag("all")}
         >
-          <Text style={styles.chipText}>Все ({docs.length})</Text>
+          <Text style={styles.chipText}>Все ({allCount})</Text>
         </Pressable>
         {availableTags.map(({ tag, count }) => (
           <Pressable
@@ -765,7 +831,7 @@ export default function CloudScreen() {
         <Text style={styles.stats}>
           {progressText
             ? `Синхронизация: ${progressText}`
-            : `Показано: ${filtered.length} · ${formatBytes(totalBytes)}`}
+            : `Показано: ${docs.length} · ${formatBytes(filteredBytes)}`}
         </Text>
         <Pressable
           style={styles.selectAllBtn}
@@ -781,7 +847,7 @@ export default function CloudScreen() {
             disabled={busyBatch}
           >
             <Text style={styles.selectAllTxt}>
-              Выбрать все ({filtered.length})
+              Выбрать все ({docs.length})
             </Text>
           </Pressable>
         ) : null}
@@ -814,35 +880,11 @@ export default function CloudScreen() {
       ) : null}
 
       <FlashList
-        data={filtered}
+        data={docs}
         numColumns={3}
-        extraData={{ selectMode, selectedKeys, downloadedKeys, busyBatch }}
+        extraData={listExtraData}
         keyExtractor={(item) => item.doc_key}
-        renderItem={({ item, index }) => {
-          const isSelected = selectedKeys.has(item.doc_key);
-          const isOnDevice = downloadedKeys.has(item.doc_key);
-
-          return (
-            <CloudTile
-              item={item}
-              itemSize={itemSize}
-              selectMode={selectMode}
-              isSelected={isSelected}
-              isOnDevice={isOnDevice}
-              onPress={() => {
-                // Пока идёт пакетная операция, выделение заблокировано (B-11).
-                if (busyBatch) return;
-                if (selectMode) toggleKey(item.doc_key);
-                else openViewer(index);
-              }}
-              onLongPress={() => {
-                if (busyBatch) return;
-                setSelectMode(true);
-                toggleKey(item.doc_key);
-              }}
-            />
-          );
-        }}
+        renderItem={renderCloudItem}
         ListEmptyComponent={
           <Text style={styles.empty}>
             Пусто. Нажми кнопку обновления справа вверху, чтобы загрузить индекс
