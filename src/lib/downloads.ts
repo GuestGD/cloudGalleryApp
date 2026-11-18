@@ -13,7 +13,7 @@ import {
   saveCloudDownload,
   updateCloudDocUrls,
 } from "./db";
-import { refreshDocUrl } from "./vk";
+import { normalizeVkUrl, refreshDocUrl } from "./vk";
 
 export const VK_CLOUD_DIR = "file:///storage/emulated/0/Pictures/vkCloud";
 const VK_CLOUD_PATH = "/storage/emulated/0/Pictures/vkCloud";
@@ -38,13 +38,75 @@ const PHOTO_SET = new Set([
 ]);
 const VIDEO_SET = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 
-export function getSafeDownloadName(title: string, ext?: string): string {
-  let base = (title || "file").replace(/[\\/:*?"<>|]/g, "_").trim();
-  const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
-  if (cleanExt && !base.toLowerCase().endsWith(`.${cleanExt}`)) {
-    base = `${base}.${cleanExt}`;
+/** Предел длины имени по UTF-8 байтам: суффикс `_doc...` тоже должен влезть в 255 (B-19). */
+const MAX_FILE_NAME_BYTES = 180;
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0x7f) bytes += 1;
+    else if (code <= 0x7ff) bytes += 2;
+    else if (code <= 0xffff) bytes += 3;
+    else bytes += 4;
   }
-  return base;
+  return bytes;
+}
+
+/** Обрезает строку по границе символа, не разрывая UTF-8 последовательность. */
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let bytes = 0;
+  let out = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    out += ch;
+  }
+  return out;
+}
+
+export function getSafeDownloadName(title: string, ext?: string): string {
+  const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  // Управляющие символы ломают имена, а ведущие точки создают скрытые файлы
+  // на Android/Linux (B-19).
+  let base = String(title ?? "")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .trim()
+    .replace(/^\.+/, "")
+    .trim();
+  if (!base) base = "file";
+
+  // Если расширение не передали явно — сохраняем то, что уже есть в имени,
+  // чтобы обрезка по байтам не съела `.ext` (B-19).
+  let effectiveExt = cleanExt;
+  if (!effectiveExt) {
+    const tail = base.match(/\.([a-z0-9]{1,10})$/i);
+    if (tail) effectiveExt = tail[1].toLowerCase();
+  }
+
+  const hasExt =
+    !!effectiveExt && base.toLowerCase().endsWith(`.${effectiveExt}`);
+  const suffix = hasExt
+    ? ""
+    : effectiveExt
+      ? `.${effectiveExt}`
+      : "";
+  let stem = hasExt
+    ? base.slice(0, base.length - (effectiveExt.length + 1))
+    : base;
+
+  const maxStemBytes = Math.max(1, MAX_FILE_NAME_BYTES - utf8ByteLength(suffix));
+  stem = truncateUtf8(stem, maxStemBytes).trim().replace(/^\.+/, "").trim();
+  if (!stem) stem = "file";
+  if (utf8ByteLength(stem) > maxStemBytes) {
+    stem = truncateUtf8(stem, maxStemBytes) || "file";
+  }
+
+  return `${stem}${suffix}`;
 }
 
 function toFileUri(uri: string): string {
@@ -320,6 +382,10 @@ export async function downloadDocToVkCloud(
 ): Promise<"downloaded" | "already"> {
   const { docKey, onProgress, registerCancel, refreshUrl } = options;
 
+  // Старые записи в SQLite могли сохранить http:// — на Android это
+  // блокируется, поэтому нормализуем перед скачиванием (B-15).
+  const safeUrl = normalizeVkUrl(url);
+
   // Уже скачан именно ЭТОТ документ (сравнение по doc_key, а не по имени).
   if (docKey && (await isDocDownloaded(docKey))) {
     return "already";
@@ -455,13 +521,13 @@ export async function downloadDocToVkCloud(
   try {
     let res: LegacyFS.FileSystemDownloadResult;
     try {
-      res = await runDownload(url);
+      res = await runDownload(safeUrl);
     } catch (err) {
       const status = extractHttpStatus(err);
       // Ссылка документа протухла — освежаем и повторяем один раз (B-06).
       if ((status === 403 || status === 404) && refreshUrl) {
         const freshUrl = await refreshUrl();
-        if (!freshUrl || freshUrl === url) throw err;
+        if (!freshUrl || freshUrl === safeUrl) throw err;
         res = await runDownload(freshUrl);
       } else {
         throw err;
@@ -475,12 +541,28 @@ export async function downloadDocToVkCloud(
       );
     } else {
       // Не-медиа (архив, PDF и т. п.): MediaLibrary умеет только фото/видео,
-      // поэтому переносим файл в Pictures/vkCloud под точным именем.
+      // поэтому копируем файл в Pictures/vkCloud под точным именем.
+      // Именно копирование, а не move: tmpDir лежит во внутреннем кэше, а
+      // VK_CLOUD_DIR — на внешней памяти, перенос между разделами падает
+      // с EXDEV (B-18).
       const dir = new Directory(VK_CLOUD_DIR);
       dir.create({ intermediates: true, idempotent: true });
       const destFile = new File(dir, fileName);
-      if (destFile.exists) destFile.delete();
-      tmpFile.move(dir);
+      try {
+        if (destFile.exists) destFile.delete();
+      } catch {}
+      tmpFile.copy(destFile);
+
+      let copiedExists = false;
+      try {
+        const info = await LegacyFS.getInfoAsync(destFile.uri);
+        copiedExists = !!info.exists;
+      } catch {
+        copiedExists = false;
+      }
+      if (!copiedExists || !destFile.exists) {
+        throw new Error("Не удалось сохранить файл в Pictures/vkCloud");
+      }
       saved = { assetId: null, localUri: toFileUri(destFile.uri), fileName };
     }
 
@@ -681,4 +763,161 @@ async function localCopyExistsVerifiedAsync(
     }
   }
   return localCopyExistsAsync(row);
+}
+
+const LOCAL_DELETE_PAGE_SIZE = 100;
+/** Жёсткий лимит страниц: альбом с тысячами фото не должен вешать UI. */
+const LOCAL_DELETE_MAX_PAGES = 50;
+
+function parentFolderName(uri: string): string {
+  const path = toLocalPath(toFileUri(uri)).replace(/\/+$/, "");
+  const idx = path.lastIndexOf("/");
+  return idx > 0 ? path.slice(idx + 1) : "";
+}
+
+async function canReadMediaLibrary(): Promise<boolean> {
+  try {
+    // Новых разрешений здесь не запрашиваем: это удаление, а не первый запуск.
+    const perm = await MediaLibrary.getPermissionsAsync();
+    return !!perm.granted;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ищет ассеты по точному URI внутри альбома с именем родительской папки.
+ * Сопоставление строго по `toFileUri(asset.uri) === toFileUri(uri)`, без имён
+ * файлов: одноимённых файлов в альбоме может быть много (B-16).
+ */
+async function findAssetIdsInAlbum(
+  folderName: string,
+  wanted: Set<string>,
+): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  if (!folderName) return found;
+
+  let album: MediaLibrary.Album | null = null;
+  try {
+    album = await MediaLibrary.getAlbumAsync(folderName);
+  } catch {
+    return found;
+  }
+  if (!album) return found;
+
+  let after: string | null = null;
+  for (let page = 0; page < LOCAL_DELETE_MAX_PAGES; page++) {
+    let info: MediaLibrary.PagedInfo<MediaLibrary.Asset>;
+    try {
+      info = await MediaLibrary.getAssetsAsync({
+        album,
+        first: LOCAL_DELETE_PAGE_SIZE,
+        mediaType: ["photo", "video"],
+        sortBy: "creationTime",
+        ...(after ? { after } : {}),
+      });
+    } catch {
+      break;
+    }
+
+    for (const asset of info.assets ?? []) {
+      const key = toFileUri(asset.uri);
+      if (wanted.has(key) && !found.has(key) && asset.id) {
+        found.set(key, asset.id);
+      }
+    }
+
+    if (found.size >= wanted.size) break;
+    if (!info.hasNextPage || !info.endCursor) break;
+    after = String(info.endCursor);
+  }
+
+  return found;
+}
+
+function localFileExists(uri: string): boolean {
+  try {
+    return new File(toFileUri(uri)).exists;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Удаляет локальные медиа, которые лежат ВНЕ Pictures/vkCloud (B-16).
+ * Просто `File.delete()` оставляет битые thumbnail в системной галерее,
+ * поэтому сначала пытаемся удалить ассеты через MediaLibrary — одним пакетным
+ * вызовом на все найденные ассеты (на Android 11+ каждый отдельный вызов
+ * показывает системный диалог). Не найденные в альбомах файлы (и платформы
+ * без прав MediaLibrary) удаляются напрямую.
+ */
+export async function deleteLocalMediaFiles(
+  uris: string[],
+): Promise<{ deleted: number; failed: number }> {
+  const unique = Array.from(
+    new Set(
+      (uris ?? [])
+        .filter((uri): uri is string => typeof uri === "string" && !!uri.trim())
+        .map((uri) => toFileUri(uri.trim())),
+    ),
+  );
+  if (!unique.length) return { deleted: 0, failed: 0 };
+
+  // 1. Группируем URI по имени родительской папки = имени альбома.
+  const byFolder = new Map<string, Set<string>>();
+  for (const uri of unique) {
+    const folder = parentFolderName(uri);
+    if (!folder) continue;
+    const bucket = byFolder.get(folder) ?? new Set<string>();
+    bucket.add(uri);
+    byFolder.set(folder, bucket);
+  }
+
+  // 2. Ищем ассеты в MediaLibrary (только при наличии прав).
+  const assetIdByUri = new Map<string, string>();
+  if (byFolder.size && (await canReadMediaLibrary())) {
+    for (const [folder, wanted] of byFolder) {
+      const found = await findAssetIdsInAlbum(folder, wanted);
+      for (const [uri, assetId] of found) assetIdByUri.set(uri, assetId);
+    }
+  }
+
+  // 3. Все найденные ассеты удаляем одним пакетным вызовом.
+  const assetIds = Array.from(new Set(assetIdByUri.values()));
+  if (assetIds.length) {
+    try {
+      const removedAll = await MediaLibrary.deleteAssetsAsync(assetIds);
+      if (!removedAll && __DEV__) {
+        console.warn("deleteLocalMediaFiles: часть ассетов осталась в галерее");
+      }
+    } catch (error) {
+      // Отказ пользователя в системном диалоге — не успех, проверим файлы ниже.
+      if (__DEV__) {
+        console.warn("deleteLocalMediaFiles deleteAssetsAsync failed:", error);
+      }
+    }
+  }
+
+  // 4. Остальные файлы (не-медиа, не найдены в альбоме, нет прав) — напрямую.
+  const rest = unique.filter((uri) => !assetIdByUri.has(uri));
+  await runPool(rest, 8, async (uri) => {
+    try {
+      const file = new File(uri);
+      if (file.exists) file.delete();
+    } catch (error) {
+      if (__DEV__) {
+        console.warn("deleteLocalMediaFiles file.delete failed:", error);
+      }
+    }
+  });
+
+  // 5. Честный результат — только по фактическому отсутствию файла на диске.
+  let deleted = 0;
+  let failed = 0;
+  await runPool(unique, 8, async (uri) => {
+    if (localFileExists(uri)) failed++;
+    else deleted++;
+  });
+
+  return { deleted, failed };
 }

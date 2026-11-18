@@ -31,6 +31,22 @@ export function getViewerSession(): {
 
 export function removeViewerItemByMsgId(msgId: number): void {
   currentItems = currentItems.filter((item) => item.msgId !== msgId);
+  currentInitialIndex = Math.max(
+    0,
+    Math.min(currentInitialIndex, currentItems.length - 1),
+  );
+}
+
+/**
+ * Синхронизирует сохранённую сессию с тем, что реально показано на экране
+ * (B-25): после удаления слайда стор не должен расходиться с viewer.
+ */
+export function setViewerItems(items: ViewerItem[]): void {
+  currentItems = items;
+  currentInitialIndex = Math.max(
+    0,
+    Math.min(currentInitialIndex, items.length - 1),
+  );
 }
 
 export function clearViewerSession(): void {

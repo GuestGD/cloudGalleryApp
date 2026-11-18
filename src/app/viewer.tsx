@@ -1,5 +1,4 @@
 import { Ionicons } from "@expo/vector-icons";
-import { File } from "expo-file-system";
 import { Image } from "expo-image";
 import { Stack, useRouter } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
@@ -33,6 +32,7 @@ import {
 } from "../lib/db";
 import {
   deleteDownloaded,
+  deleteLocalMediaFiles,
   downloadCloudDoc,
   downloadDocToVkCloud,
   ensureDownloadPermission,
@@ -43,6 +43,7 @@ import {
   clearViewerSession,
   getViewerSession,
   removeViewerItemByMsgId,
+  setViewerItems,
   ViewerItem,
 } from "../lib/viewerStore";
 import { deleteChatMessage, formatBytes } from "../lib/vk";
@@ -360,8 +361,12 @@ export default function ViewerScreen() {
         }
         await removeLocalCloudLink(current.url);
       } else {
-        const file = new File(current.url);
-        if (file.exists) file.delete();
+        // Файл вне Pictures/vkCloud: удаляем через MediaStore, иначе в галерее
+        // остаются битые thumbnail (B-16).
+        const res = await deleteLocalMediaFiles([current.url]);
+        if (res.failed > 0) {
+          throw new Error("Не удалось удалить файл.");
+        }
         await removeLocalCloudLink(current.url);
       }
 
@@ -371,6 +376,7 @@ export default function ViewerScreen() {
         return;
       }
       setIsZoomed(false);
+      setViewerItems(next);
       setItems(next);
       setActiveIndex((prev) => Math.min(prev, next.length - 1));
     } catch (e: any) {
@@ -419,6 +425,7 @@ export default function ViewerScreen() {
               return;
             }
             setIsZoomed(false);
+            setViewerItems(next);
             setItems(next);
             setActiveIndex((prev) => Math.min(prev, next.length - 1));
           } catch (e: any) {
@@ -472,7 +479,9 @@ export default function ViewerScreen() {
         initialNumToRender={1}
         maxToRenderPerBatch={2}
         windowSize={3}
-        keyExtractor={(item, idx) => `${item.msgId ?? item.url}_${idx}`}
+        keyExtractor={(item) =>
+          item.docKey ? item.docKey : `${item.msgId ?? "local"}_${item.url}`
+        }
         getItemLayout={(_, index) => ({
           length: width,
           offset: width * index,

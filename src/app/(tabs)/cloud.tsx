@@ -35,6 +35,7 @@ import { runPool } from "../../lib/concurrency";
 import { setViewerSession } from "../../lib/viewerStore";
 import {
   formatBytes,
+  normalizeVkUrl,
   refreshDocUrlsForMessages,
   syncCloudFromVk,
   syncCloudIncrementalFromVk,
@@ -177,6 +178,8 @@ export default function CloudScreen() {
   const cancelBatchRef = useRef(false);
   // Набор активных функций отмены — кнопка «Стоп» отменяет все загрузки разом.
   const activeCancelFnsRef = useRef<Set<() => Promise<void>>>(new Set());
+  // Защита от setState после размонтирования (B-27).
+  const mountedRef = useRef(true);
 
   const clearBannerTimer = useCallback(() => {
     if (bannerTimerRef.current) {
@@ -185,11 +188,23 @@ export default function CloudScreen() {
     }
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      // Отменяем пакетную операцию и таймер баннера при уходе с экрана (B-27).
+      cancelBatchRef.current = true;
+      clearBannerTimer();
+    };
+  }, [clearBannerTimer]);
+
   const showBanner = useCallback(
     (text: string) => {
+      if (!mountedRef.current) return;
       clearBannerTimer();
       setBatchBanner(text);
       bannerTimerRef.current = setTimeout(() => {
+        if (!mountedRef.current) return;
         setBatchBanner("");
         bannerTimerRef.current = null;
       }, 3000);
@@ -202,6 +217,7 @@ export default function CloudScreen() {
       getCloudDocs(),
       getDownloadedDocKeys(),
     ]);
+    if (!mountedRef.current) return;
     setDocs(rows);
     setDownloadedKeys(dlSet);
   }, []);
@@ -239,13 +255,18 @@ export default function CloudScreen() {
       try {
         const stale = await getStaleCloudDocs(6 * 60 * 60);
         if (!stale.length) return;
-        setProgressText(`Обновление ссылок: 0 / ${stale.length}`);
+        if (mountedRef.current) {
+          setProgressText(`Обновление ссылок: 0 / ${stale.length}`);
+        }
         const fresh = await refreshDocUrlsForMessages(
           token,
           peerId,
           stale.map((d) => d.msg_id),
-          (done, total) =>
-            setProgressText(`Обновление ссылок: ${done} / ${total}`),
+          (done, total) => {
+            if (mountedRef.current) {
+              setProgressText(`Обновление ссылок: ${done} / ${total}`);
+            }
+          },
         );
         const updates: { docKey: string; url: string }[] = [];
         for (const doc of stale) {
@@ -284,7 +305,9 @@ export default function CloudScreen() {
           s.vkToken,
           Number(s.peerId),
           maxMsgId,
-          (loaded, total) => setProgressText(`${loaded} / ${total}`),
+          (loaded, total) => {
+            if (mountedRef.current) setProgressText(`${loaded} / ${total}`);
+          },
         );
         await upsertCloudDocs(fresh);
         if (fresh.length) {
@@ -297,7 +320,9 @@ export default function CloudScreen() {
         const fresh = await syncCloudFromVk(
           s.vkToken,
           Number(s.peerId),
-          (loaded, total) => setProgressText(`${loaded} / ${total}`),
+          (loaded, total) => {
+            if (mountedRef.current) setProgressText(`${loaded} / ${total}`);
+          },
         );
         await replaceCloudDocs(fresh);
         showBanner(`Синхронизировано: ${fresh.length} файлов`);
@@ -307,10 +332,14 @@ export default function CloudScreen() {
       await refreshStaleUrls(s.vkToken, Number(s.peerId));
       await loadLocal();
     } catch (e: any) {
-      Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
+      if (mountedRef.current) {
+        Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
+      }
     } finally {
-      setSyncing(false);
-      setProgressText("");
+      if (mountedRef.current) {
+        setSyncing(false);
+        setProgressText("");
+      }
     }
   };
 
@@ -345,16 +374,22 @@ export default function CloudScreen() {
       const fresh = await syncCloudFromVk(
         s.vkToken,
         Number(s.peerId),
-        (loaded, total) => setProgressText(`${loaded} / ${total}`),
+        (loaded, total) => {
+          if (mountedRef.current) setProgressText(`${loaded} / ${total}`);
+        },
       );
       await replaceCloudDocs(fresh);
       showBanner(`Полная синхронизация: ${fresh.length} файлов`);
       await loadLocal();
     } catch (e: any) {
-      Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
+      if (mountedRef.current) {
+        Alert.alert("Ошибка синхронизации", e?.message ?? String(e));
+      }
     } finally {
-      setSyncing(false);
-      setProgressText("");
+      if (mountedRef.current) {
+        setSyncing(false);
+        setProgressText("");
+      }
     }
   };
 
@@ -461,7 +496,8 @@ export default function CloudScreen() {
   const openViewer = (index: number) => {
     setViewerSession(
       filtered.map((d) => ({
-        url: d.url,
+        // Старые записи в SQLite могли сохранить http:// (B-15).
+        url: normalizeVkUrl(d.url),
         title: d.title,
         ext: d.ext,
         size: d.size,
@@ -507,6 +543,7 @@ export default function CloudScreen() {
     const fracs = new Map<number, number>();
     let lastProgressUpdate = 0;
     const recomputePct = (force = false) => {
+      if (!mountedRef.current) return;
       const now = Date.now();
       if (!force && now - lastProgressUpdate < 200) {
         return;
@@ -523,7 +560,9 @@ export default function CloudScreen() {
         async (item, idx) => {
           if (cancelBatchRef.current) return;
 
-          setBatchStatus(`Скачано ${done} / ${total} · ${item.title}`);
+          if (mountedRef.current) {
+            setBatchStatus(`Скачано ${done} / ${total} · ${item.title}`);
+          }
           recomputePct(true);
 
           let myCancel: (() => Promise<void>) | null = null;
@@ -583,15 +622,17 @@ export default function CloudScreen() {
         firstErrorMessage = error?.message ?? String(error);
       }
     } finally {
-      setBusyBatch(false);
-      setBatchMode(null);
-      setBatchStatus("");
-      setBatchPct(0);
-      setSelectMode(false);
-      setSelectedKeys(new Set());
+      if (mountedRef.current) {
+        setBusyBatch(false);
+        setBatchMode(null);
+        setBatchStatus("");
+        setBatchPct(0);
+        setSelectMode(false);
+        setSelectedKeys(new Set());
+      }
 
       const dlSet = await getDownloadedDocKeys();
-      setDownloadedKeys(dlSet);
+      if (mountedRef.current) setDownloadedKeys(dlSet);
 
       const stoppedTxt = cancelBatchRef.current ? " (остановлено)" : "";
       const reasonTxt =
@@ -625,16 +666,20 @@ export default function CloudScreen() {
                 toDeleteLocal.map((d) => ({ docKey: d.doc_key })),
               );
               const dlSet = await getDownloadedDocKeys();
-              setDownloadedKeys(dlSet);
-              setSelectMode(false);
-              setSelectedKeys(new Set());
+              if (mountedRef.current) {
+                setDownloadedKeys(dlSet);
+                setSelectMode(false);
+                setSelectedKeys(new Set());
+              }
               showBanner(
                 `Удалено с устройства: ${res.deleted}${res.failed ? `, ошибок: ${res.failed}` : ""}`,
               );
             } finally {
-              setBusyBatch(false);
-              setBatchMode(null);
-              setBatchStatus("");
+              if (mountedRef.current) {
+                setBusyBatch(false);
+                setBatchMode(null);
+                setBatchStatus("");
+              }
             }
           },
         },

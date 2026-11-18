@@ -1,3 +1,4 @@
+import Constants from "expo-constants";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as MediaLibrary from "expo-media-library";
 import { useEffect, useState } from "react";
@@ -28,6 +29,10 @@ const ALLOWED_UPLOAD_ROOTS = [
   "/storage/emulated/0/DCIM",
   "/storage/emulated/0/Download",
 ];
+
+/** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
+const APP_PACKAGE =
+  Constants.expoConfig?.android?.package ?? "com.anonymous.CloudGalleryApp";
 
 /** GROUP_ID — только цифры (ведущий «-» у id сообщества отбрасывается). */
 export function sanitizeGroupId(raw: string): string {
@@ -291,7 +296,7 @@ export default function SettingsScreen() {
       try {
         await IntentLauncher.startActivityAsync(
           IntentLauncher.ActivityAction.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-          { data: "package:com.anonymous.CloudGalleryApp" },
+          { data: `package:${APP_PACKAGE}` },
         );
       } catch {
         try {

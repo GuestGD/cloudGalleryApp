@@ -1,5 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { FlashList } from "@shopify/flash-list";
+import Constants from "expo-constants";
 import { Directory, File } from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
 import { Image } from "expo-image";
@@ -48,9 +49,16 @@ import {
   sendDocMessage,
   uploadFileToDocs,
 } from "../../lib/vk";
-import { deleteDownloaded, VK_CLOUD_DIR } from "../../lib/downloads";
+import {
+  deleteDownloaded,
+  deleteLocalMediaFiles,
+  VK_CLOUD_DIR,
+} from "../../lib/downloads";
 
 const ROOT_PATH = "/storage/emulated/0";
+/** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
+const APP_PACKAGE =
+  Constants.expoConfig?.android?.package ?? "com.anonymous.CloudGalleryApp";
 const PHOTO_EXTS = new Set([
   "jpg",
   "jpeg",
@@ -199,6 +207,8 @@ async function moveFileToDir(
     const existing = new File(destDir, srcFile.name);
     if (existing.exists) {
       srcFile.rename(buildUniqueName(srcFile.name));
+      // rename мог тихо не сработать — тогда двигать нечего.
+      if (!srcFile.exists) return null;
     }
     srcFile.move(destDir);
     // После rename/move объект File указывает на новое расположение —
@@ -206,8 +216,17 @@ async function moveFileToDir(
     if (!srcFile.exists) return null;
     const finalUri = toFileUri(srcFile.uri);
     const info = await statFileInfo(finalUri, fallbackSize, fallbackMtime);
+    if (!info.exists) return null;
+    // Размер — единственная проверка целостности после переноса (B-17).
+    if (fallbackSize > 0 && info.size !== fallbackSize) return null;
     return { uri: finalUri, size: info.size, mtimeSec: info.mtimeSec };
-  } catch {
+  } catch (error) {
+    if (__DEV__) {
+      console.warn(
+        "moveFileToDir: перенос через ФС не удался, пробуем MediaLibrary:",
+        error,
+      );
+    }
     // Fallback через MediaLibrary — тоже без addAssetsToAlbum (B-03).
     const albumName = cleanDir.split("/").pop() || "vkUploaded";
     const holder: { asset: MediaLibrary.Asset | null } = { asset: null };
@@ -274,6 +293,8 @@ export default function DeviceTabScreen() {
   const { width } = useWindowDimensions();
   const itemSize = Math.floor((width - 8) / 3);
   const scanIdRef = useRef(0);
+  // Защита от обновлений состояния после размонтирования экрана (B-27).
+  const mountedRef = useRef(true);
 
   const [currentPath, setCurrentPath] = useState(ROOT_PATH);
   const [dirs, setDirs] = useState<DirEntry[]>([]);
@@ -306,8 +327,16 @@ export default function DeviceTabScreen() {
     currentPathRef.current = currentPath;
   }, [currentPath]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadUploadedLocal = useCallback(async () => {
     const map = await getUploadedLocalMap();
+    if (!mountedRef.current) return;
     setUploadedLocal(map);
   }, []);
 
@@ -316,6 +345,7 @@ export default function DeviceTabScreen() {
       // Устаревшим считается и «старый» скан, и скан другой папки:
       // последний вызов должен соответствовать текущему пути (B-07).
       const isStale = () =>
+        !mountedRef.current ||
         scanIdRef.current !== myScanId ||
         currentPathRef.current !== targetPath;
 
@@ -412,6 +442,7 @@ export default function DeviceTabScreen() {
 
       await new Promise((r) => setTimeout(r, 0));
       if (
+        !mountedRef.current ||
         scanIdRef.current !== myScanId ||
         currentPathRef.current !== targetPath
       ) {
@@ -438,7 +469,9 @@ export default function DeviceTabScreen() {
         if (cached) {
           // Stale-while-revalidate: мгновенно показываем кэш,
           // пересканирование тихо идёт в фоне.
-          if (currentPathRef.current !== targetPath) return;
+          if (!mountedRef.current || currentPathRef.current !== targetPath) {
+            return;
+          }
           setDirs(cached.dirs);
           setMedia(cached.media);
           setHasAccess(true);
@@ -452,6 +485,7 @@ export default function DeviceTabScreen() {
         await scanFolder(targetPath, myScanId, false);
       } catch (e: any) {
         if (
+          !mountedRef.current ||
           scanIdRef.current !== myScanId ||
           currentPathRef.current !== targetPath
         ) {
@@ -533,7 +567,7 @@ export default function DeviceTabScreen() {
       try {
         await IntentLauncher.startActivityAsync(
           IntentLauncher.ActivityAction.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-          { data: "package:com.anonymous.CloudGalleryApp" },
+          { data: `package:${APP_PACKAGE}` },
         );
       } catch {
         await Linking.openSettings();
@@ -607,6 +641,7 @@ export default function DeviceTabScreen() {
     if (!chosen.length) return;
 
     const s = await loadSettings();
+    if (!mountedRef.current) return;
     if (!s.vkToken || !s.groupId || !s.peerId) {
       Alert.alert(
         "Нет настроек VK",
@@ -618,7 +653,7 @@ export default function DeviceTabScreen() {
     const peerId = Number(s.peerId);
     // Ключ очереди привязан к диалогу: pending_chat очищается при смене чата,
     // поэтому вложения старого диалога не уйдут в новый (B-08).
-    const chatKey = `${s.groupId.replace("-", "")}:${peerId}`;
+    const chatKey = `${s.groupId.replace(/\D/g, "")}:${peerId}`;
     const alreadyInUploadedDir =
       currentPath.replace(/\/+$/, "") === s.uploadedDir.replace(/\/+$/, "");
 
@@ -651,6 +686,16 @@ export default function DeviceTabScreen() {
     let lastUploadProgressUpdate = 0;
     let flood = false;
 
+    // Учёт обработанных файлов: успех, пропуск и ошибка (B-24).
+    // Отмена по «Стоп» обработанным файлом не считается.
+    const bumpProgress = (name: string, suffix = "") => {
+      uploadDoneRef.current++;
+      if (!mountedRef.current) return;
+      setUploadStatus(
+        `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${name}${suffix}`,
+      );
+    };
+
     try {
       setUploading(true);
 
@@ -668,6 +713,7 @@ export default function DeviceTabScreen() {
             // для этого файла, а не по совпадению имени и размера (B-01).
             if (isUploadedLocally(uploadedLocal, item)) {
               skipped++;
+              bumpProgress(item.name, " (уже в облаке)");
               const link = uploadedLocal.get(item.uri);
               if (s.moveAfterUpload && !alreadyInUploadedDir && link?.docKey) {
                 try {
@@ -694,9 +740,11 @@ export default function DeviceTabScreen() {
               return;
             }
 
-            setUploadStatus(
-              `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${item.name}`,
-            );
+            if (mountedRef.current) {
+              setUploadStatus(
+                `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${item.name}`,
+              );
+            }
 
             const pending = await getPendingChat(pkey);
             let attach = pending?.attach ?? "";
@@ -722,6 +770,7 @@ export default function DeviceTabScreen() {
                   item.uri,
                   item.name,
                   (frac) => {
+                    if (!mountedRef.current) return;
                     const now = Date.now();
                     if (frac === 1 || now - lastUploadProgressUpdate >= 200) {
                       lastUploadProgressUpdate = now;
@@ -747,9 +796,11 @@ export default function DeviceTabScreen() {
                   stopUploadRef.current = true;
                   flood = true;
                   failed++;
+                  bumpProgress(item.name);
                   return;
                 }
                 failed++;
+                bumpProgress(item.name);
                 if (!firstErrorMessage) {
                   firstErrorMessage = err?.message ?? String(err);
                 }
@@ -844,13 +895,11 @@ export default function DeviceTabScreen() {
               }
 
               ok++;
-              uploadDoneRef.current++;
-              setUploadStatus(
-                `Выгрузка: ${uploadDoneRef.current} / ${chosen.length} · ${item.name}`,
-              );
+              bumpProgress(item.name);
             });
           } catch (err: any) {
-            if (err instanceof FloodControlError) {
+            const isFlood = err instanceof FloodControlError;
+            if (isFlood) {
               flood = true;
               stopUploadRef.current = true;
             }
@@ -858,6 +907,10 @@ export default function DeviceTabScreen() {
             // Первая причина важнее счётчика: покажем её в итоговом алерте (S-08).
             if (!firstErrorMessage) {
               firstErrorMessage = err?.message ?? String(err);
+            }
+            // Отмена по «Стоп» не считается обработанным файлом (B-24).
+            if (isFlood || !stopUploadRef.current) {
+              bumpProgress(item.name);
             }
           }
         },
@@ -874,11 +927,13 @@ export default function DeviceTabScreen() {
       }
     } finally {
       uploadingRef.current = false;
-      setUploading(false);
-      setUploadStatus("");
-      setUploadPct(0);
-      setSelectMode(false);
-      setSelected(new Set());
+      if (mountedRef.current) {
+        setUploading(false);
+        setUploadStatus("");
+        setUploadPct(0);
+        setSelectMode(false);
+        setSelected(new Set());
+      }
       await loadUploadedLocal();
 
       // Обновляем ту папку, которая открыта сейчас, а не захваченную
@@ -889,20 +944,22 @@ export default function DeviceTabScreen() {
       scanCacheRef.current.delete(shownPath);
       await readFolder(shownPath, true);
 
-      if (flood) {
-        Alert.alert(
-          "Лимит ВК (100 сообщений за раз)",
-          "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы остаются в очереди и отправятся при следующем запуске.",
-        );
-      } else {
-        Alert.alert(
-          "Загрузка завершена",
-          `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}${
-            failed > 0 && firstErrorMessage
-              ? `\nПричина: ${firstErrorMessage}`
-              : ""
-          }`,
-        );
+      if (mountedRef.current) {
+        if (flood) {
+          Alert.alert(
+            "Лимит ВК (100 сообщений за раз)",
+            "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы остаются в очереди и отправятся при следующем запуске.",
+          );
+        } else {
+          Alert.alert(
+            "Загрузка завершена",
+            `Загружено: ${ok}\nУже было в облаке: ${skipped}\nОшибок: ${failed}${
+              failed > 0 && firstErrorMessage
+                ? `\nПричина: ${firstErrorMessage}`
+                : ""
+            }`,
+          );
+        }
       }
     }
   };
@@ -947,14 +1004,15 @@ export default function DeviceTabScreen() {
       }
     }
 
-    for (const item of otherItems) {
+    // Файлы вне Pictures/vkCloud удаляем через MediaStore, чтобы в системной
+    // галерее не оставались битые thumbnail (B-16).
+    if (otherItems.length) {
       try {
-        const file = new File(item.uri);
-        if (file.exists) file.delete();
-        if (new File(item.uri).exists) failed++;
-        else deleted++;
+        const res = await deleteLocalMediaFiles(otherItems.map((m) => m.uri));
+        deleted += res.deleted;
+        failed += res.failed;
       } catch {
-        failed++;
+        failed += otherItems.length;
       }
     }
 
@@ -969,6 +1027,7 @@ export default function DeviceTabScreen() {
     scanCacheRef.current.delete(currentPath);
     await readFolder(currentPath, true);
     await loadUploadedLocal();
+    if (!mountedRef.current) return;
     setSelectMode(false);
     setSelected(new Set());
     Alert.alert(

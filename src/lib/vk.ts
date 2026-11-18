@@ -103,20 +103,32 @@ export async function vkCallWithRetry<T = any>(
   params: Record<string, string | number> = {},
   maxRetries = 3,
 ): Promise<T> {
+  // Ровно один запрос даже при maxRetries = 0 (B-13).
+  const attempts = Math.max(1, Math.floor(maxRetries));
   let delay = 350;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  for (let attempt = 1; ; attempt++) {
     try {
       return await vkCall<T>(token, method, params);
     } catch (err) {
-      if (err instanceof TooManyRequestsError && attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, delay));
+      // FloodControl (код 9) не ретраится: повтор только усугубит блокировку.
+      // Too many requests (код 6) — ретраим с экспоненциальной паузой и
+      // случайным jitter, чтобы параллельные запросы не били синхронно.
+      if (err instanceof TooManyRequestsError && attempt < attempts) {
+        const pause = delay + Math.floor(Math.random() * 250);
+        await new Promise((r) => setTimeout(r, pause));
         delay *= 2;
         continue;
       }
       throw err;
     }
   }
-  return await vkCall<T>(token, method, params);
+}
+
+/** VK отдаёт часть ссылок по http:// — на Android это блокируется (B-15). */
+export function normalizeVkUrl(raw: unknown): string {
+  const value = String(raw ?? "").trim();
+  if (!value) return "";
+  return value.replace(/^http:\/\//i, "https://");
 }
 
 export async function detectPeerId(token: string): Promise<number> {
@@ -268,7 +280,7 @@ export function pickPreviewUrl(doc: any): string {
     sizes.find((s) => s.type === "m") ??
     sizes[sizes.length - 1];
   const raw = String(preferred?.src ?? preferred?.url ?? "");
-  return raw.startsWith("http://") ? raw.replace("http://", "https://") : raw;
+  return normalizeVkUrl(raw);
 }
 
 export function parseTags(text: string): string[] {
@@ -512,7 +524,7 @@ export function docToCloudDoc(doc: any, msgId: number, text: string): CloudDoc {
     size: Number(doc.size ?? 0),
     ext: String(doc.ext ?? "").toLowerCase(),
     date: Number(doc.date ?? Math.floor(Date.now() / 1000)),
-    url: doc.url ?? "",
+    url: normalizeVkUrl(doc.url),
     preview_url: pickPreviewUrl(doc),
     text,
     tags_json: JSON.stringify(parseTags(text)),
@@ -557,7 +569,7 @@ export async function syncCloudFromVk(
             size: Number(d.size ?? 0),
             ext: String(d.ext ?? "").toLowerCase(),
             date: Number(d.date ?? msg.date ?? 0),
-            url: d.url ?? "",
+            url: normalizeVkUrl(d.url),
             preview_url: pickPreviewUrl(d),
             text,
             tags_json: tagsJson,
@@ -677,7 +689,7 @@ export async function refreshDocUrl(
       for (const att of msg.attachments ?? []) {
         if (att.type !== "doc" || !att.doc) continue;
         if (`doc${att.doc.owner_id}_${att.doc.id}` !== docKey) continue;
-        const url = String(att.doc.url ?? "");
+        const url = normalizeVkUrl(att.doc.url);
         return url || null;
       }
     }
@@ -712,7 +724,7 @@ export async function refreshDocUrlsForMessages(
         for (const att of msg.attachments ?? []) {
           if (att.type !== "doc" || !att.doc) continue;
           const key = `doc${att.doc.owner_id}_${att.doc.id}`;
-          const url = String(att.doc.url ?? "");
+          const url = normalizeVkUrl(att.doc.url);
           if (url) result.set(key, url);
         }
       }
@@ -745,5 +757,8 @@ export function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
   }
-  return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} КБ`;
+  }
+  return `${Math.max(0, Math.round(bytes))} Б`;
 }

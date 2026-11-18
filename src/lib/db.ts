@@ -226,7 +226,7 @@ export async function saveSettings(s: AppSettings): Promise<void> {
       )
     ).map((r) => [r.key, r.value]),
   );
-  const nextGroupId = s.groupId.trim().replace("-", "");
+  const nextGroupId = s.groupId.trim().replace(/\D/g, "");
   const nextPeerId = s.peerId.trim();
   const chatChanged =
     (previous.get("groupId") ?? "") !== nextGroupId ||
