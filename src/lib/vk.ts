@@ -271,7 +271,11 @@ export async function fetchGroupInfo(
 }
 
 export function pickPreviewUrl(doc: any): string {
-  const sizes: any[] = doc?.preview?.photo?.sizes ?? [];
+  // Оставляем только размеры, у которых реально есть ссылка, иначе на
+  // Android ссылка без src/url не откроется (B-15).
+  const sizes: any[] = (doc?.preview?.photo?.sizes ?? []).filter(
+    (s: any) => s && (s?.src || s?.url),
+  );
   if (!sizes.length) return "";
   const preferred =
     sizes.find((s) => s.type === "q") ??
@@ -281,6 +285,16 @@ export function pickPreviewUrl(doc: any): string {
     sizes[sizes.length - 1];
   const raw = String(preferred?.src ?? preferred?.url ?? "");
   return normalizeVkUrl(raw);
+}
+
+/**
+ * Информация о документе, полученная при пакетном освежении ссылок.
+ */
+export interface RefreshedDocInfo {
+  url: string;
+  previewUrl: string;
+  width: number;
+  height: number;
 }
 
 /**
@@ -811,16 +825,16 @@ export async function refreshDocUrl(
 
 /**
  * Пакетное обновление ссылок сообщений (не более 100 id за вызов).
- * Возвращает doc_key → свежий url.
+ * Возвращает doc_key → { url, previewUrl, width, height }.
  */
 export async function refreshDocUrlsForMessages(
   token: string,
   peerId: number,
   msgIds: number[],
   onProgress?: (done: number, total: number) => void,
-): Promise<Map<string, string>> {
+): Promise<Map<string, RefreshedDocInfo>> {
   const unique = Array.from(new Set(msgIds.filter((id) => id > 0)));
-  const result = new Map<string, string>();
+  const result = new Map<string, RefreshedDocInfo>();
 
   for (let i = 0; i < unique.length; i += 100) {
     const chunk = unique.slice(i, i + 100);
@@ -835,7 +849,14 @@ export async function refreshDocUrlsForMessages(
           if (att.type !== "doc" || !att.doc) continue;
           const key = `doc${att.doc.owner_id}_${att.doc.id}`;
           const url = normalizeVkUrl(att.doc.url);
-          if (url) result.set(key, url);
+          if (!url) continue;
+          const dims = pickDocDimensions(att.doc);
+          result.set(key, {
+            url,
+            previewUrl: pickPreviewUrl(att.doc),
+            width: dims.width,
+            height: dims.height,
+          });
         }
       }
     } catch {

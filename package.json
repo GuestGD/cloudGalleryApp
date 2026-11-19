@@ -49,7 +49,8 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "lint": "expo lint",
-    "ptd": "ptd src src.txt"
+    "ptd": "ptd src src.txt",
+    "ex": "adb reverse tcp:8081 tcp:8081 && expo start --localhost"
   },
   "private": true
 }

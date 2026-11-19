@@ -23,6 +23,7 @@ import {
 } from "react-native";
 import {
   CloudDoc,
+  getCloudDownloads,
   getCloudDocsTotalCount,
   getMaxCloudMsgId,
   getStaleCloudDocs,
@@ -41,6 +42,7 @@ import {
   ensureDownloadPermission,
   getDownloadedDocKeys,
 } from "../../lib/downloads";
+import { extFromName } from "../../lib/downloadName";
 import { runPool } from "../../lib/concurrency";
 import { setViewerSession } from "../../lib/viewerStore";
 import {
@@ -54,15 +56,18 @@ import {
 
 type SortMode = CloudDocsSortMode;
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
+const PHOTO_EXTS = new Set(["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"]);
 const TAGS_LIMIT = 20;
 /** Задержка поиска: SQL-запрос не выполняется на каждый символ (P-04). */
 const SEARCH_DEBOUNCE_MS = 250;
 
 /**
- * Ячейка сетки облака (P-08): миниатюра — только preview_url. Полный оригинал
- * (item.url) никогда не грузится ради превью. Ошибка запоминается по doc_key,
- * поэтому переиспользованная ячейка с другим документом показывает превью
- * снова — без useEffect и setState в нём.
+ * Ячейка сетки облака (P-08): превью по приоритету:
+ * 1) нормализованный preview_url (если не упал),
+ * 2) локальная копия из cloud_downloads (нулевой трафик),
+ * 3) normalizeVkUrl(item.url) — только для фото, никогда для видео/не-медиа.
+ * Ошибка запоминается по конкретному URI, поэтому при появлении нового URL
+ * у того же doc_key картинка загружается заново.
  */
 const CloudTile = React.memo(function CloudTile({
   item,
@@ -70,21 +75,43 @@ const CloudTile = React.memo(function CloudTile({
   selectMode,
   isSelected,
   isOnDevice,
+  localUri,
   onPress,
   onLongPress,
+  onPreviewError,
 }: {
   item: CloudDoc;
   itemSize: number;
   selectMode: boolean;
   isSelected: boolean;
   isOnDevice: boolean;
+  localUri?: string;
   onPress: () => void;
   onLongPress: () => void;
+  onPreviewError?: (item: CloudDoc) => void;
 }) {
-  const isVideo = VIDEO_EXTS.has(item.ext);
-  const [failedDocKey, setFailedDocKey] = useState<string | null>(null);
-  const previewUri =
-    item.preview_url && failedDocKey !== item.doc_key ? item.preview_url : "";
+  const ext = (item.ext || extFromName(item.title)).toLowerCase();
+  const isPhoto = PHOTO_EXTS.has(ext);
+  const isVideo = VIDEO_EXTS.has(ext);
+  const [failedUri, setFailedUri] = useState<string | null>(null);
+
+  const previewUri = normalizeVkUrl(item.preview_url);
+  const urlUri = normalizeVkUrl(item.url);
+
+  // Приоритет 1 — preview_url; 2 — локальная копия (нулевой трафик);
+  // 3 — оригинальная ссылка item.url только для фото. item.url никогда не
+  // подставляем для видео и не-медиа документов.
+  let sourceUri = "";
+  let isUrlFallback = false;
+
+  if (previewUri && failedUri !== previewUri) {
+    sourceUri = previewUri;
+  } else if (isPhoto && localUri && failedUri !== localUri) {
+    sourceUri = localUri;
+  } else if (isPhoto && urlUri && failedUri !== urlUri) {
+    sourceUri = urlUri;
+    isUrlFallback = true;
+  }
 
   return (
     <Pressable
@@ -93,15 +120,20 @@ const CloudTile = React.memo(function CloudTile({
       onLongPress={onLongPress}
     >
       <View style={[styles.tile, isSelected && styles.tileSelected]}>
-        {previewUri ? (
+        {sourceUri ? (
           <Image
-            source={{ uri: previewUri }}
+            source={{ uri: sourceUri }}
             recyclingKey={item.doc_key}
             cachePolicy="memory-disk"
             transition={120}
             style={styles.thumb}
             contentFit="cover"
-            onError={() => setFailedDocKey(item.doc_key)}
+            priority={isUrlFallback ? ("low" as const) : undefined}
+            allowDownscaling={isUrlFallback}
+            onError={() => {
+              setFailedUri(sourceUri);
+              onPreviewError?.(item);
+            }}
           />
         ) : (
           <View style={styles.placeholder}>
@@ -155,6 +187,9 @@ export default function CloudScreen() {
   const [downloadedKeys, setDownloadedKeys] = useState<Set<string>>(
     new Set(),
   );
+  const [downloadedUris, setDownloadedUris] = useState<Map<string, string>>(
+    new Map(),
+  );
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string>("all");
@@ -185,6 +220,14 @@ export default function CloudScreen() {
   const activeCancelFnsRef = useRef<Set<() => Promise<void>>>(new Set());
   // Защита от setState после размонтирования (B-27).
   const mountedRef = useRef(true);
+  // doc_key, которые уже освежали в этой сессии — иначе битый файл уходит в
+  // бесконечный цикл «ошибка → refresh → та же ошибка».
+  const refreshErrorKeysRef = useRef<Set<string>>(new Set());
+  // Очередь документов на дебаунсированный пакетный refresh превью.
+  const pendingRefreshRef = useRef<Map<string, { msgId: number; docKey: string }>>(
+    new Map(),
+  );
+  const refreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearBannerTimer = useCallback(() => {
     if (bannerTimerRef.current) {
@@ -197,10 +240,15 @@ export default function CloudScreen() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      // Отменяем пакетную операцию, синхронизацию и таймер баннера (B-27).
+      // Отменяем пакетную операцию, синхронизацию, таймер баннера и
+      // отложенный refresh превью (B-27).
       cancelBatchRef.current = true;
       syncCancelRef.current = true;
       clearBannerTimer();
+      if (refreshTimeoutRef.current) {
+        clearTimeout(refreshTimeoutRef.current);
+        refreshTimeoutRef.current = null;
+      }
     };
   }, [clearBannerTimer]);
 
@@ -227,9 +275,18 @@ export default function CloudScreen() {
   );
 
   const loadLocal = useCallback(async () => {
-    const dlSet = await getDownloadedDocKeys();
+    const [dlSet, rows] = await Promise.all([
+      getDownloadedDocKeys(),
+      getCloudDownloads(),
+    ]);
     if (!mountedRef.current) return;
     setDownloadedKeys(dlSet);
+    // Локальные URI скачанных копий — для fallback-превью без трафика.
+    const uris = new Map<string, string>();
+    for (const row of rows) {
+      if (dlSet.has(row.doc_key)) uris.set(row.doc_key, row.local_uri);
+    }
+    setDownloadedUris(uris);
     // Сами документы перечитываются эффектом ниже: фильтр и сортировка в SQL.
     setReloadToken((prev) => prev + 1);
   }, []);
@@ -309,14 +366,50 @@ export default function CloudScreen() {
             }
           },
         );
-        const updates: { docKey: string; url: string }[] = [];
+        const updates: {
+          docKey: string;
+          url: string;
+          previewUrl: string;
+          width: number;
+          height: number;
+        }[] = [];
+        const byKey = new Map<
+          string,
+          { url: string; previewUrl: string; width: number; height: number }
+        >();
         for (const doc of stale) {
-          const url = fresh.get(doc.doc_key);
+          const data = fresh.get(doc.doc_key);
           // url_fetched_at обновляем для ВСЕХ найденных документов, иначе одни
           // и те же строки будут запрашиваться при каждой синхронизации (B-06).
-          if (url) updates.push({ docKey: doc.doc_key, url });
+          if (data) {
+            byKey.set(doc.doc_key, data);
+            updates.push({
+              docKey: doc.doc_key,
+              url: data.url,
+              previewUrl: data.previewUrl,
+              width: data.width,
+              height: data.height,
+            });
+          }
         }
         await updateCloudDocUrls(updates);
+        // Сразу подставляем свежие preview_url/размеры в текущий список, чтобы
+        // плитки FlashList обновились без перезагрузки экрана.
+        if (updates.length && mountedRef.current) {
+          setDocs((prev) =>
+            prev.map((doc) => {
+              const data = byKey.get(doc.doc_key);
+              if (!data) return doc;
+              return {
+                ...doc,
+                url: data.url,
+                preview_url: data.previewUrl,
+                width: data.width,
+                height: data.height,
+              };
+            }),
+          );
+        }
       } catch (error) {
         // Ссылки обновятся при следующей синхронизации, но причину видно в dev.
         if (__DEV__) {
@@ -325,6 +418,104 @@ export default function CloudScreen() {
       }
     },
     [],
+  );
+
+  /**
+   * Дебаунсированный (~200 мс) пакетный refresh превью для плиток, у
+   * которых expo-image вернул onError. Не чаще 1 раза на doc_key за
+   * сессию (refreshErrorKeysRef) — иначе битый файл уходит в бесконечный
+   * цикл «ошибка → refresh → та же ошибка».
+   */
+  const flushPreviewRefresh = useCallback(async () => {
+    refreshTimeoutRef.current = null;
+    const pending = Array.from(pendingRefreshRef.current.values());
+    pendingRefreshRef.current.clear();
+    if (!pending.length) return;
+
+    let s: Awaited<ReturnType<typeof loadSettings>>;
+    try {
+      s = await loadSettings();
+    } catch {
+      return;
+    }
+    if (!s.vkToken || !s.peerId) return;
+
+    try {
+      const fresh = await refreshDocUrlsForMessages(
+        s.vkToken,
+        Number(s.peerId),
+        pending.map((p) => p.msgId),
+      );
+
+      const updates: {
+        docKey: string;
+        url: string;
+        previewUrl: string;
+        width: number;
+        height: number;
+      }[] = [];
+      const byKey = new Map<
+        string,
+        { url: string; previewUrl: string; width: number; height: number }
+      >();
+
+      for (const p of pending) {
+        // Помечаем ключ как отработанный в этой сессии — защита от бесконечного цикла.
+        refreshErrorKeysRef.current.add(p.docKey);
+        const data = fresh.get(p.docKey);
+        if (!data) continue;
+        byKey.set(p.docKey, data);
+        updates.push({
+          docKey: p.docKey,
+          url: data.url,
+          previewUrl: data.previewUrl,
+          width: data.width,
+          height: data.height,
+        });
+      }
+
+      if (updates.length) {
+        await updateCloudDocUrls(updates);
+        // Сразу подставляем свежие preview_url/размеры в текущий список,
+        // плитки FlashList обновились без перезагрузки экрана.
+        if (mountedRef.current) {
+          setDocs((prev) =>
+            prev.map((doc) => {
+              const data = byKey.get(doc.doc_key);
+              if (!data) return doc;
+              return {
+                ...doc,
+                url: data.url,
+                preview_url: data.previewUrl,
+                width: data.width,
+                height: data.height,
+              };
+            }),
+          );
+        }
+      }
+    } catch (error) {
+      if (__DEV__) {
+        console.warn("flushPreviewRefresh failed:", error);
+      }
+    }
+  }, []);
+
+  const schedulePreviewRefresh = useCallback(
+    (item: CloudDoc) => {
+      if (!item.msg_id || !item.doc_key) return;
+      if (refreshErrorKeysRef.current.has(item.doc_key)) return;
+      pendingRefreshRef.current.set(item.doc_key, {
+        msgId: item.msg_id,
+        docKey: item.doc_key,
+      });
+      if (refreshTimeoutRef.current) return;
+      refreshTimeoutRef.current = setTimeout(() => {
+        refreshTimeoutRef.current = null;
+        void flushPreviewRefresh();
+      }, 200);
+    },
+    [flushPreviewRefresh],
   );
 
   const handleSync = async () => {
@@ -707,14 +898,21 @@ export default function CloudScreen() {
   };
 
   const listExtraData = useMemo(
-    () => ({ selectMode, selectedKeys, downloadedKeys, busyBatch }),
-    [selectMode, selectedKeys, downloadedKeys, busyBatch],
+    () => ({
+      selectMode,
+      selectedKeys,
+      downloadedKeys,
+      busyBatch,
+      downloadedUris,
+    }),
+    [selectMode, selectedKeys, downloadedKeys, busyBatch, downloadedUris],
   );
 
   const renderCloudItem = useCallback(
     ({ item, index }: { item: CloudDoc; index: number }) => {
       const isSelected = selectedKeys.has(item.doc_key);
       const isOnDevice = downloadedKeys.has(item.doc_key);
+      const localUri = downloadedUris.get(item.doc_key);
 
       return (
         <CloudTile
@@ -723,6 +921,7 @@ export default function CloudScreen() {
           selectMode={selectMode}
           isSelected={isSelected}
           isOnDevice={isOnDevice}
+          localUri={localUri}
           onPress={() => {
             // Пока идёт пакетная операция, выделение заблокировано (B-11).
             if (busyBatch) return;
@@ -734,16 +933,19 @@ export default function CloudScreen() {
             setSelectMode(true);
             toggleKey(item.doc_key);
           }}
+          onPreviewError={() => schedulePreviewRefresh(item)}
         />
       );
     },
     [
       busyBatch,
       downloadedKeys,
+      downloadedUris,
       itemSize,
       openViewer,
       selectMode,
       selectedKeys,
+      schedulePreviewRefresh,
       toggleKey,
     ],
   );

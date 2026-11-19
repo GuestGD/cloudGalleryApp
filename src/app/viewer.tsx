@@ -270,7 +270,20 @@ export default function ViewerScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  const stageHeight = Math.max(240, height - 185 - insets.bottom);
+  // Реальная высота контейнера просмотра между верхней и нижней панелями
+  // измеряется через onLayout; до первого layout — безопасный fallback.
+  const [stageHeight, setStageHeight] = useState<number | null>(null);
+
+  const onStageLayout = useCallback(
+    (e: any) => {
+      const h = e.nativeEvent.layout.height;
+      if (h > 0 && stageHeight !== h) setStageHeight(h);
+    },
+    [stageHeight],
+  );
+
+  const slideHeight =
+    stageHeight ?? Math.max(240, height - 185 - insets.bottom);
 
   const session = useMemo(() => getViewerSession(), []);
   const [items, setItems] = useState<ViewerItem[]>(session.items);
@@ -278,6 +291,7 @@ export default function ViewerScreen() {
   const [isZoomed, setIsZoomed] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [deletingLocal, setDeletingLocal] = useState(false);
+  const [deletingChat, setDeletingChat] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
   const [isDownloaded, setIsDownloaded] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
@@ -288,6 +302,7 @@ export default function ViewerScreen() {
   } | null>(null);
 
   const current = items[activeIndex];
+  const showTopBar = Boolean(current && !current.isLocal && !!current.msgId);
   const itemsRef = useRef(items);
   // Одна попытка обновления на документ: битый файл не должен вызывать
   // бесконечный цикл «ошибка → refresh → та же ошибка».
@@ -538,7 +553,7 @@ export default function ViewerScreen() {
   };
 
   const handleDeleteFromChat = async () => {
-    if (!current?.msgId) return;
+    if (!current?.msgId || deletingChat) return;
     const msgId = current.msgId;
 
     // Одно сообщение VK может содержать несколько документов, а
@@ -560,6 +575,7 @@ export default function ViewerScreen() {
         text: "Удалить",
         style: "destructive",
         onPress: async () => {
+          setDeletingChat(true);
           try {
             const s = await loadSettings();
             const docKeys = await getCloudDocKeysByMsgId(msgId);
@@ -581,6 +597,8 @@ export default function ViewerScreen() {
             setActiveIndex((prev) => Math.min(prev, next.length - 1));
           } catch (e: any) {
             Alert.alert("Ошибка", e?.message ?? String(e));
+          } finally {
+            setDeletingChat(false);
           }
         },
       },
@@ -613,57 +631,79 @@ export default function ViewerScreen() {
         }}
       />
 
-      <FlatList
-        data={items}
-        horizontal
-        pagingEnabled
-        scrollEnabled={!isZoomed}
-        showsHorizontalScrollIndicator={false}
-        initialScrollIndex={session.initialIndex}
-        initialNumToRender={1}
-        maxToRenderPerBatch={2}
-        windowSize={3}
-        keyExtractor={(item) =>
-          item.docKey ? item.docKey : `${item.msgId ?? "local"}_${item.url}`
-        }
-        getItemLayout={(_, index) => ({
-          length: width,
-          offset: width * index,
-          index,
-        })}
-        onMomentumScrollEnd={(e) => {
-          const idx = Math.round(e.nativeEvent.contentOffset.x / width);
-          if (idx >= 0 && idx < items.length) {
-            setIsZoomed(false);
-            setActiveIndex(idx);
+      {showTopBar && (
+        <View style={styles.topBar}>
+          <Pressable
+            style={[styles.topBarBtn, deletingChat && styles.btnDisabled]}
+            onPress={handleDeleteFromChat}
+            disabled={deletingChat}
+          >
+            {deletingChat ? (
+              <ActivityIndicator size="small" color="#fff" />
+            ) : (
+              <>
+                <Ionicons name="trash-outline" size={16} color="#fff" />
+                <Text style={styles.topBarBtnText}>Удалить из чата</Text>
+              </>
+            )}
+          </Pressable>
+        </View>
+      )}
+
+      <View style={styles.stage} onLayout={onStageLayout}>
+        <FlatList
+          style={{ height: slideHeight }}
+          data={items}
+          horizontal
+          pagingEnabled
+          scrollEnabled={!isZoomed}
+          showsHorizontalScrollIndicator={false}
+          initialScrollIndex={session.initialIndex}
+          initialNumToRender={1}
+          maxToRenderPerBatch={2}
+          windowSize={3}
+          keyExtractor={(item) =>
+            item.docKey ? item.docKey : `${item.msgId ?? "local"}_${item.url}`
           }
-        }}
-        renderItem={({ item, index }) => {
-          const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
-          return isVideo ? (
-            <VideoSlide
-              uri={item.url}
-              width={width}
-              height={stageHeight}
-              isActive={index === activeIndex}
-              onError={() => {
-                void refreshStaleUrl(item);
-              }}
-            />
-          ) : (
-            <ZoomableImage
-              uri={item.url}
-              width={width}
-              height={stageHeight}
-              isZoomed={isZoomed && index === activeIndex}
-              onZoomChange={handleZoomChange}
-              onError={() => {
-                void refreshStaleUrl(item);
-              }}
-            />
-          );
-        }}
-      />
+          getItemLayout={(_, index) => ({
+            length: width,
+            offset: width * index,
+            index,
+          })}
+          onMomentumScrollEnd={(e) => {
+            const idx = Math.round(e.nativeEvent.contentOffset.x / width);
+            if (idx >= 0 && idx < items.length) {
+              setIsZoomed(false);
+              setActiveIndex(idx);
+            }
+          }}
+          renderItem={({ item, index }) => {
+            const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
+            return isVideo ? (
+              <VideoSlide
+                uri={item.url}
+                width={width}
+                height={slideHeight}
+                isActive={index === activeIndex}
+                onError={() => {
+                  void refreshStaleUrl(item);
+                }}
+              />
+            ) : (
+              <ZoomableImage
+                uri={item.url}
+                width={width}
+                height={slideHeight}
+                isZoomed={isZoomed && index === activeIndex}
+                onZoomChange={handleZoomChange}
+                onError={() => {
+                  void refreshStaleUrl(item);
+                }}
+              />
+            );
+          }}
+        />
+      </View>
 
       <View style={[styles.footer, { paddingBottom: 12 + insets.bottom }]}>
         <Text style={styles.meta} numberOfLines={2}>
@@ -729,14 +769,6 @@ export default function ViewerScreen() {
                 )}
               </Pressable>
             )}
-            {current.msgId ? (
-              <Pressable
-                style={styles.btnDanger}
-                onPress={handleDeleteFromChat}
-              >
-                <Text style={styles.btnTxt}>Удалить из чата</Text>
-              </Pressable>
-            ) : null}
           </View>
         )}
       </View>
@@ -827,6 +859,9 @@ export default function ViewerScreen() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#000" },
   center: { justifyContent: "center", alignItems: "center" },
+  // Контейнер области просмотра между верхней и нижней панелями; его реальная
+  // высота измеряется через onLayout.
+  stage: { flex: 1 },
   media: { width: "100%", height: "100%" },
   footer: {
     backgroundColor: "#12161e",
@@ -836,6 +871,28 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: "#232a36",
   },
+  // Верхняя панель с кнопкой «Удалить из чата» (только для облачных элементов).
+  topBar: {
+    backgroundColor: "#12161e",
+    borderBottomWidth: 1,
+    borderBottomColor: "#232a36",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  topBarBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#7a2424",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  topBarBtnText: { color: "#fff", fontWeight: "600", fontSize: 13 },
   meta: { color: "#d5dde6", fontSize: 13 },
   savedRow: {
     flexDirection: "row",

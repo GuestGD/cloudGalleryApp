@@ -1268,6 +1268,24 @@ export default function DeviceTabScreen() {
                 );
               }
               if (savedDoc) {
+                // При первичной выгрузке фото VK может ещё не generarть
+                // preview (превью могло не быть готово на момент docs.save).
+                // Дозапрашиваем документ из чата, чтобы превью сохранилось
+                // в индекс облака сразу.
+                if (
+                  PHOTO_EXTS.has(item.ext) &&
+                  !savedDoc?.preview?.photo?.sizes
+                ) {
+                  const refetched = await fetchDocFromMessage(
+                    s.vkToken,
+                    peerId,
+                    msgId,
+                    attach,
+                  );
+                  if (refetched?.preview?.photo?.sizes) {
+                    savedDoc = refetched;
+                  }
+                }
                 await upsertCloudDoc(docToCloudDoc(savedDoc, msgId, text));
               }
 

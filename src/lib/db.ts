@@ -33,6 +33,15 @@ export interface CloudDoc {
   height: number;
 }
 
+export interface CloudDocUrlUpdate {
+  docKey: string;
+  url: string;
+  /** preview_url — перезаписываем только непустым, иначе оставляем старый. */
+  previewUrl?: string;
+  width?: number;
+  height?: number;
+}
+
 export type CloudDocsSortMode = "newest" | "size" | "name";
 
 export interface CloudDocsQuery {
@@ -957,18 +966,37 @@ export async function countCloudDocsByMsgId(msgId: number): Promise<number> {
 }
 
 export async function updateCloudDocUrls(
-  updates: { docKey: string; url: string }[],
+  updates: CloudDocUrlUpdate[],
 ): Promise<void> {
   if (!updates.length) return;
   const db = await getDb();
   const now = Math.floor(Date.now() / 1000);
   const statement = await db.prepareAsync(
-    "UPDATE cloud_docs SET url = ?, url_fetched_at = ? WHERE doc_key = ?",
+    `UPDATE cloud_docs
+     SET url = ?,
+         url_fetched_at = ?,
+         preview_url = CASE WHEN ? <> '' THEN ? ELSE preview_url END,
+         width = CASE WHEN ? > 0 THEN ? ELSE width END,
+         height = CASE WHEN ? > 0 THEN ? ELSE height END
+     WHERE doc_key = ?`,
   );
   try {
     await db.withTransactionAsync(async () => {
       for (const u of updates) {
-        await statement.executeAsync(u.url, now, u.docKey);
+        const preview = String(u.previewUrl ?? "");
+        const width = Number(u.width ?? 0);
+        const height = Number(u.height ?? 0);
+        await statement.executeAsync(
+          u.url,
+          now,
+          preview,
+          preview,
+          width,
+          width,
+          height,
+          height,
+          u.docKey,
+        );
       }
     });
   } finally {
@@ -988,7 +1016,8 @@ export async function getStaleCloudDocs(
   const cutoff = Math.floor(Date.now() / 1000) - maxAgeSec;
   return db.getAllAsync<CloudDoc>(
     `SELECT * FROM cloud_docs
-     WHERE url_fetched_at <= ? AND url <> ''
+     WHERE (url_fetched_at <= ? AND url <> '')
+        OR (preview_url = '' AND url <> '' AND ext IN ('jpg','jpeg','png','webp','heic','heif','gif'))
      ORDER BY msg_id DESC
      LIMIT ?`,
     cutoff,
