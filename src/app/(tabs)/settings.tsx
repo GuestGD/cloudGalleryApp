@@ -1,6 +1,6 @@
 import Constants from "expo-constants";
 import * as IntentLauncher from "expo-intent-launcher";
-import * as MediaLibrary from "expo-media-library";
+import * as MediaLibrary from "expo-media-library/legacy";
 import { useEffect, useState } from "react";
 import {
   Alert,
@@ -285,14 +285,49 @@ export default function SettingsScreen() {
 
   const openAllFilesPermission = async () => {
     try {
-      if (Number(Platform.Version) < 30) {
-        await PermissionsAndroid.requestMultiple([
+      const apiLevel = Number(Platform.Version) || 0;
+      if (apiLevel < 30) {
+        // Android 7–10: обычные runtime-разрешения на чтение и запись.
+        const res = await PermissionsAndroid.requestMultiple([
           PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
           PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
         ]);
+        const readRes =
+          res[PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE];
+        const writeRes =
+          res[PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE];
+        const granted =
+          readRes === PermissionsAndroid.RESULTS.GRANTED &&
+          writeRes === PermissionsAndroid.RESULTS.GRANTED;
+        if (granted) return;
+
+        const blocked =
+          readRes === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN ||
+          writeRes === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN;
+        if (blocked) {
+          // Системный диалог больше не появится — только настройки.
+          await Linking.openSettings();
+          return;
+        }
+        Alert.alert(
+          "Нет доступа к памяти",
+          "Разрешите доступ к файлам в настройках приложения.",
+          [
+            { text: "Отмена", style: "cancel" },
+            {
+              text: "Настройки",
+              onPress: () => {
+                void Linking.openSettings();
+              },
+            },
+          ],
+        );
         return;
       }
-      await MediaLibrary.requestPermissionsAsync();
+
+      // Android 13+: просим только фото/видео, без лишнего READ_MEDIA_AUDIO.
+      await MediaLibrary.requestPermissionsAsync(false, ["photo", "video"]);
+
       try {
         await IntentLauncher.startActivityAsync(
           IntentLauncher.ActivityAction.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,

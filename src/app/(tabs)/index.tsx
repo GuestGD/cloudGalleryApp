@@ -24,8 +24,12 @@ import {
 } from "react-native";
 import { createMutex, runPool } from "../../lib/concurrency";
 import {
+  getCloudDocNameIndex,
+  getCloudDocSizeIndex,
+  getDownloadedLocalMap,
   getPendingChat,
   getUploadedLocalMap,
+  type DownloadedLocalRef,
   hasUploadPrivacyAck,
   isRandomIdPending,
   loadSettings,
@@ -50,10 +54,17 @@ import {
   uploadFileToDocs,
 } from "../../lib/vk";
 import {
+  canWriteToVkCloudDir,
   deleteDownloaded,
   deleteLocalMediaFiles,
   VK_CLOUD_DIR,
 } from "../../lib/downloads";
+import {
+  localUriKey,
+  normalizeLocalUri,
+  toFileUri,
+  toLocalPath,
+} from "../../lib/localUri";
 
 const ROOT_PATH = "/storage/emulated/0";
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
@@ -97,8 +108,42 @@ const SHORTCUTS = [
   { label: "vkUploaded", path: `${ROOT_PATH}/Pictures/vkUploaded` },
 ];
 
-function toFileUri(path: string): string {
-  return path.startsWith("file://") ? path : `file://${path}`;
+/** Отдаёт управление UI-потоку при переборе больших папок. */
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Реальная проверка доступа к общей памяти.
+ *
+ * На Android 11+ `Directory.list()` без MANAGE_EXTERNAL_STORAGE не бросает
+ * ошибку, а молча возвращает пустой/обрезанный список. Поэтому проверяем
+ * реальную запись в Pictures/vkCloud: без «Доступа ко всем файлам» она
+ * падает с EACCES, и это нельзя спутать с пустой папкой.
+ */
+async function hasAndroidStorageAccess(): Promise<boolean> {
+  if (Platform.OS !== "android") return true;
+  const api = Number(Platform.Version) || 0;
+
+  if (api < 30) {
+    // Android 7–10: нужны оба разрешения, иначе запись/перенос файлов
+    // упадёт уже после выбора файлов.
+    const [read, write] = await Promise.all([
+      PermissionsAndroid.check(
+        PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
+      ),
+      PermissionsAndroid.check(
+        PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+      ),
+    ]);
+    return read && write;
+  }
+
+  // На Android 11+ единственный надёжный признак — реальная запись в
+  // Pictures/vkCloud: без MANAGE_EXTERNAL_STORAGE Directory.create() и
+  // File.create() падают с EACCES, а list() может молча вернуть пустой список.
+  // force: разрешение могли отозвать, пока приложение было свёрнуто.
+  return canWriteToVkCloudDir(true);
 }
 
 // Сериализует fallback-создание/дополнение альбомов через MediaLibrary,
@@ -201,19 +246,148 @@ function folderCacheSet<K, V>(cache: Map<K, V>, key: K, value: V): void {
 }
 
 /**
- * Файл действительно выгружен, только если есть запись local_cloud для
- * ЭТОГО файла (uri + размер + mtime). Совпадение имени и размера с облачным
- * документом ничего не доказывает (B-01).
+ * Подтверждённая выгрузка: запись local_cloud именно для ЭТОГО файла
+ * (uri + размер + mtime). Для произвольных папок этого достаточно, а
+ * совпадение имени/размера там ничего не доказывает (B-01).
  */
+function uploadedLinkFor(uploaded: UploadedLocalMap, item: MediaEntry) {
+  // Directory.list() отдаёт %-кодированный URI, а в local_cloud путь мог быть
+  // сохранён как в кодированном, так и в обычном виде — сравниваем канонически.
+  return (
+    uploaded.get(localUriKey(item.uri)) ??
+    uploaded.get(normalizeLocalUri(item.uri)) ??
+    uploaded.get(item.uri)
+  );
+}
+
 function isUploadedLocally(
   uploaded: UploadedLocalMap,
   item: MediaEntry,
 ): boolean {
-  const link = uploaded.get(item.uri);
+  const link = uploadedLinkFor(uploaded, item);
   if (!link) return false;
   if (link.size !== item.size) return false;
   if (!link.mtime) return true;
   return Math.abs(link.mtime - item.mtimeSec) <= 5;
+}
+
+type CloudCounterpart = { docKey: string; msgId: number };
+
+/** Копии из облака: local_uri → документ (таблица cloud_downloads). */
+type DownloadedLocalMap = Map<string, DownloadedLocalRef>;
+/** Те же копии по фактическому имени файла (URI медиа может не совпадать). */
+type DownloadedNameMap = Map<string, DownloadedLocalRef>;
+
+/** Индекс облака по «имя|размер». */
+type CloudNameIndex = Map<string, CloudCounterpart>;
+/** Индекс облака по размеру; null — размер подходит нескольким документам. */
+type CloudSizeIndex = Map<number, CloudCounterpart | null>;
+
+/**
+ * Всё, что нужно для сопоставления локального файла с облаком. Объект вместо
+ * длинного списка аргументов: перепутать порядок индексов здесь слишком легко.
+ */
+interface CloudMatchIndex {
+  /** Подтверждённые выгрузки: local_uri → документ (local_cloud). */
+  uploaded: UploadedLocalMap;
+  /** Скачанные копии: local_uri → документ (cloud_downloads). */
+  downloaded: DownloadedLocalMap;
+  /** Те же копии по фактическому имени файла. */
+  downloadedByName: DownloadedNameMap;
+  cloudNames: CloudNameIndex;
+  cloudSizes: CloudSizeIndex;
+  uploadedDir: string;
+}
+
+/**
+ * Служебные папки приложения: Pictures/vkCloud (скачанное из облака) и папка
+ * выгрузки (по умолчанию Pictures/vkUploaded). Файлы здесь уже были в облаке.
+ */
+function isServiceFolderFile(uri: string, uploadedDir: string): boolean {
+  const path = toLocalPath(uri).replace(/\/+$/, "");
+  const dirs = [VK_CLOUD_DIR, uploadedDir]
+    .map((dir) => toLocalPath(dir).replace(/\/+$/, ""))
+    .filter(Boolean);
+  return dirs.some((dir) => path === dir || path.startsWith(`${dir}/`));
+}
+
+/** Суффикс, который buildUniqueName добавляет при переносе в vkUploaded. */
+const UPLOADED_NAME_STAMP_RE = /_\d{8}_\d{6}(?=\.[^.]+$|$)/;
+/** Суффикс, который withDocSuffix добавляет при коллизии имён в vkCloud. */
+const DOC_SUFFIX_RE = /_doc_?-?\d+_\d+(?=\.[^.]+$|$)/i;
+
+/**
+ * Варианты исходного имени файла: перемещение в vkUploaded и скачивание с
+ * коллизией добавляют суффиксы, которых нет в названии облачного документа.
+ */
+function cloudNameCandidates(name: string): string[] {
+  const out: string[] = [];
+  let current = String(name ?? "").toLowerCase();
+  for (let i = 0; i < 4; i++) {
+    if (!out.includes(current)) out.push(current);
+    const next = current
+      .replace(UPLOADED_NAME_STAMP_RE, "")
+      .replace(DOC_SUFFIX_RE, "");
+    if (next === current) break;
+    current = next;
+  }
+  return out;
+}
+
+/**
+ * Копия из облака по записи cloud_downloads: сначала по точному URI, затем по
+ * фактическому имени файла. Для медиа MediaLibrary может отдать content:// или
+ * другой путь, поэтому URI из учёта не всегда совпадает с путём в папке.
+ */
+function findDownloadedCounterpart(
+  index: CloudMatchIndex,
+  item: MediaEntry,
+): CloudCounterpart | null {
+  const byName = isServiceFolderFile(item.uri, index.uploadedDir)
+    ? index.downloadedByName.get(item.name.toLowerCase())
+    : undefined;
+  const copy =
+    index.downloaded.get(localUriKey(item.uri)) ??
+    index.downloaded.get(normalizeLocalUri(item.uri)) ??
+    index.downloaded.get(item.uri) ??
+    byName;
+  if (!copy) return null;
+  // Размер — единственная проверка целостности: файл могли заменить на другой.
+  if (copy.size > 0 && item.size > 0 && copy.size !== item.size) return null;
+  return { docKey: copy.docKey, msgId: copy.msgId };
+}
+
+/**
+ * Файл из служебной папки, для которого есть однозначное совпадение с облаком.
+ * Сначала «имя + размер» по индексу облака, затем — уникальный размер: фото,
+ * скачанное браузером, называется иначе, но байты те же. Заменяет потерянные
+ * записи local_cloud и cloud_downloads.
+ */
+function findServiceFolderCounterpart(
+  index: CloudMatchIndex,
+  item: MediaEntry,
+): CloudCounterpart | null {
+  if (!index.cloudNames.size && !index.cloudSizes.size) return null;
+  if (!isServiceFolderFile(item.uri, index.uploadedDir)) return null;
+  for (const name of cloudNameCandidates(item.name)) {
+    const match = index.cloudNames.get(`${name}|${item.size}`);
+    if (match) return match;
+  }
+  // null в индексе означает «размер неоднозначен» — такую метку не ставим.
+  if (item.size <= 0) return null;
+  return index.cloudSizes.get(item.size) ?? null;
+}
+
+/**
+ * Файл уже есть в облаке: подтверждённая выгрузка (local_cloud), точная
+ * скачанная копия или файл в служебной папке, однозначно найденный в облаке.
+ */
+function isInCloud(index: CloudMatchIndex, item: MediaEntry): boolean {
+  if (isUploadedLocally(index.uploaded, item)) return true;
+  return (
+    findDownloadedCounterpart(index, item) !== null ||
+    findServiceFolderCounterpart(index, item) !== null
+  );
 }
 
 /** random_id, не занятый другой записью очереди отправки (B-04). */
@@ -255,7 +429,7 @@ async function moveFileToDir(
     // После rename/move объект File указывает на новое расположение —
     // берём фактический URI, а не склейку пути вручную.
     if (!srcFile.exists) return null;
-    const finalUri = toFileUri(srcFile.uri);
+    const finalUri = normalizeLocalUri(srcFile.uri);
     const info = await statFileInfo(finalUri, fallbackSize, fallbackMtime);
     if (!info.exists) return null;
     // Размер — единственная проверка целостности после переноса (B-17).
@@ -272,11 +446,21 @@ async function moveFileToDir(
     const albumName = cleanDir.split("/").pop() || "vkUploaded";
     const holder: { asset: MediaLibrary.Asset | null } = { asset: null };
     await albumMutex.runExclusive(async () => {
-      const album = await MediaLibrary.getAlbumAsync(albumName);
-      if (album) {
-        holder.asset = await MediaLibrary.createAssetAsync(srcFile.uri, album);
-        return;
+      // Ошибки чтения альбома (Android 13–15 с ограниченным доступом) не
+      // должны прерывать перенос: пробуем создать ассет без альбома.
+      try {
+        const album = await MediaLibrary.getAlbumAsync(albumName);
+        if (album) {
+          holder.asset = await MediaLibrary.createAssetAsync(
+            srcFile.uri,
+            album,
+          );
+          if (holder.asset) return;
+        }
+      } catch {
+        holder.asset = null;
       }
+
       try {
         // Альбом создаётся сразу с файлом внутри — без диалога перемещения.
         const newAlbum = await MediaLibrary.createAlbumAsync(
@@ -300,11 +484,16 @@ async function moveFileToDir(
       } catch {
         holder.asset = null;
       }
+
       if (!holder.asset) {
         // Платформа без initialAssetLocalUri — создаём ассет и альбом.
-        const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
-        await MediaLibrary.createAlbumAsync(albumName, asset, false);
-        holder.asset = asset;
+        try {
+          const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
+          await MediaLibrary.createAlbumAsync(albumName, asset, false);
+          holder.asset = asset;
+        } catch {
+          holder.asset = null;
+        }
       }
     });
 
@@ -315,14 +504,20 @@ async function moveFileToDir(
     }
     // Удалять исходник можно только после подтверждения, что ассет реально
     // создан: иначе потеряется единственная копия файла.
-    const assetInfo = await statFileInfo(asset.uri, fallbackSize, fallbackMtime);
+    const assetUri = normalizeLocalUri(asset.uri);
+    const assetInfo = await statFileInfo(assetUri, fallbackSize, fallbackMtime);
     if (!assetInfo.exists) return null;
     if (fallbackSize > 0 && assetInfo.size !== fallbackSize) return null;
     try {
-      if (srcFile.exists) srcFile.delete();
+      if (srcFile.exists) {
+        // Удаляем через MediaStore: прямой File.delete() оставляет в галерее
+        // битую запись на уже несуществующий файл. Если удалить не удалось,
+        // исходник остаётся (дубликат безопаснее потери данных).
+        await deleteLocalMediaFiles([srcFile.uri]);
+      }
     } catch {}
     return {
-      uri: toFileUri(asset.uri),
+      uri: assetUri,
       size: assetInfo.size,
       mtimeSec: assetInfo.mtimeSec,
     };
@@ -342,6 +537,49 @@ export default function DeviceTabScreen() {
   const [media, setMedia] = useState<MediaEntry[]>([]);
   const [uploadedLocal, setUploadedLocal] = useState<UploadedLocalMap>(
     new Map(),
+  );
+  // Копии из облака и однозначный индекс облака: вместе с uploadedLocal они
+  // позволяют отметить файлы, у которых запись local_cloud потерялась.
+  const [downloadedLocal, setDownloadedLocal] = useState<DownloadedLocalMap>(
+    new Map(),
+  );
+  const [cloudNameIndex, setCloudNameIndex] = useState<CloudNameIndex>(
+    new Map(),
+  );
+  const [cloudSizeIndex, setCloudSizeIndex] = useState<CloudSizeIndex>(
+    new Map(),
+  );
+  const [uploadedDir, setUploadedDir] = useState("");
+
+  // Имя файла может отличаться от URI в учёте скачиваний — индексируем копии
+  // по фактическому имени, чтобы метка «в облаке» не зависела от формата URI.
+  const downloadedByName = useMemo(() => {
+    const map: DownloadedNameMap = new Map();
+    for (const ref of downloadedLocal.values()) {
+      const name = String(ref.fileName ?? "").trim().toLowerCase();
+      if (name && !map.has(name)) map.set(name, ref);
+    }
+    return map;
+  }, [downloadedLocal]);
+
+  // Единый набор индексов: все проверки «файл есть в облаке» идут через него.
+  const cloudMatch = useMemo<CloudMatchIndex>(
+    () => ({
+      uploaded: uploadedLocal,
+      downloaded: downloadedLocal,
+      downloadedByName,
+      cloudNames: cloudNameIndex,
+      cloudSizes: cloudSizeIndex,
+      uploadedDir,
+    }),
+    [
+      uploadedLocal,
+      downloadedLocal,
+      downloadedByName,
+      cloudNameIndex,
+      cloudSizeIndex,
+      uploadedDir,
+    ],
   );
   const [sortMode, setSortMode] = useState<SortMode>("size");
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -376,9 +614,19 @@ export default function DeviceTabScreen() {
   }, []);
 
   const loadUploadedLocal = useCallback(async () => {
-    const map = await getUploadedLocalMap();
+    const [map, downloaded, cloudNames, cloudSizes, s] = await Promise.all([
+      getUploadedLocalMap(),
+      getDownloadedLocalMap(),
+      getCloudDocNameIndex(),
+      getCloudDocSizeIndex(),
+      loadSettings(),
+    ]);
     if (!mountedRef.current) return;
     setUploadedLocal(map);
+    setDownloadedLocal(downloaded);
+    setCloudNameIndex(cloudNames);
+    setCloudSizeIndex(cloudSizes);
+    setUploadedDir(s.uploadedDir);
   }, []);
 
   const scanFolder = useCallback(
@@ -410,8 +658,11 @@ export default function DeviceTabScreen() {
         ext: string;
       }[] = [];
 
+      let iterated = 0;
       for (const item of items) {
         if (isStale()) return;
+        // На папках с тысячами файлов даём UI-потоку отрисовать кадр.
+        if (++iterated % 100 === 0) await yieldToUi();
         if (item instanceof Directory) {
           nextDirs.push({
             name: item.name,
@@ -439,11 +690,15 @@ export default function DeviceTabScreen() {
       // вызов моста на файл вместо async getInfoAsync. getInfoAsync остаётся
       // только как fallback, если нужных свойств в сборке нет.
       const nextMedia: MediaEntry[] = [];
+      let statted = 0;
       await runPool(
         candidates,
         16,
         async (c) => {
           if (isStale()) return;
+          // readFileStatSync — синхронный вызов моста; на слабых Android 7–9
+          // тысячи таких вызовов подряд подвешивают UI.
+          if (++statted % 40 === 0) await yieldToUi();
           try {
             const file = new File(c.uri);
             if (!file.exists) return;
@@ -510,10 +765,17 @@ export default function DeviceTabScreen() {
       }
 
       try {
-        if (Platform.OS === "android" && Number(Platform.Version) < 30) {
-          const ok = await PermissionsAndroid.check(
-            PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
-          );
+        if (Platform.OS === "android") {
+          // Android 7–10: READ+WRITE, Android 11+: фактический доступ к
+          // общей памяти (list() без MANAGE молча возвращает пустоту).
+          const ok = await hasAndroidStorageAccess();
+          if (
+            !mountedRef.current ||
+            scanIdRef.current !== myScanId ||
+            currentPathRef.current !== targetPath
+          ) {
+            return;
+          }
           setHasAccess(ok);
           if (!ok) {
             setDirs([]);
@@ -606,32 +868,77 @@ export default function DeviceTabScreen() {
 
   const requestAccess = async () => {
     try {
-      const apiLevel = Number(Platform.Version);
+      const apiLevel = Number(Platform.Version) || 0;
       if (apiLevel < 30) {
+        // Android 7–10: нужны и чтение, и запись — иначе перенос/удаление
+        // файлов упадёт уже после выбора.
         const res = await PermissionsAndroid.requestMultiple([
           PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
           PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
         ]);
         const readRes =
           res[PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE];
-        if (readRes === PermissionsAndroid.RESULTS.GRANTED) {
+        const writeRes =
+          res[PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE];
+        const granted =
+          readRes === PermissionsAndroid.RESULTS.GRANTED &&
+          writeRes === PermissionsAndroid.RESULTS.GRANTED;
+
+        if (granted) {
           await readFolder(currentPath, true);
           return;
         }
-        if (readRes === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
+
+        const blocked =
+          readRes === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN ||
+          writeRes === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN;
+        if (blocked) {
+          // Повторный системный диалог не появится — только настройки.
           await Linking.openSettings();
+          return;
         }
+
+        Alert.alert(
+          "Нет доступа к памяти",
+          "Разрешите доступ к файлам и медиа в настройках приложения, иначе папки будут пустыми.",
+          [
+            { text: "Отмена", style: "cancel" },
+            {
+              text: "Настройки",
+              onPress: () => {
+                void Linking.openSettings();
+              },
+            },
+          ],
+        );
         return;
       }
 
+      // Android 11+: цепочка интентов, как в настройках. Первый открывает
+      // страницу «Все файлы» конкретно для приложения, второй — общий список.
+      let opened = false;
       try {
         await IntentLauncher.startActivityAsync(
           IntentLauncher.ActivityAction.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
           { data: `package:${APP_PACKAGE}` },
         );
+        opened = true;
       } catch {
+        try {
+          await IntentLauncher.startActivityAsync(
+            IntentLauncher.ActivityAction.MANAGE_ALL_FILES_ACCESS_PERMISSION,
+          );
+          opened = true;
+        } catch {
+          opened = false;
+        }
+      }
+      if (!opened) {
         await Linking.openSettings();
       }
+
+      // Пользователь мог выдать доступ, пока activity была открыта.
+      await readFolder(currentPath, true);
     } catch (e: any) {
       setError(e?.message ?? String(e));
     }
@@ -662,12 +969,12 @@ export default function DeviceTabScreen() {
     [sortedMedia, selected],
   );
   const toUpload = useMemo(
-    () => selectedMedia.filter((m) => !isUploadedLocally(uploadedLocal, m)),
-    [selectedMedia, uploadedLocal],
+    () => selectedMedia.filter((m) => !isInCloud(cloudMatch, m)),
+    [selectedMedia, cloudMatch],
   );
   const toDeleteLocal = useMemo(
-    () => selectedMedia.filter((m) => isUploadedLocally(uploadedLocal, m)),
-    [selectedMedia, uploadedLocal],
+    () => selectedMedia.filter((m) => isInCloud(cloudMatch, m)),
+    [selectedMedia, cloudMatch],
   );
 
   const cycleSort = () => {
@@ -688,7 +995,7 @@ export default function DeviceTabScreen() {
 
   const selectTop10NotInCloud = () => {
     const bySize = [...media]
-      .filter((m) => !isUploadedLocally(uploadedLocal, m))
+      .filter((m) => !isInCloud(cloudMatch, m))
       .sort((a, b) => b.size - a.size)
       .slice(0, 10);
     if (!bySize.length) {
@@ -794,12 +1101,18 @@ export default function DeviceTabScreen() {
 
             const pkey = `${chatKey}|${item.uri}|${item.size}|${item.mtimeSec}`;
 
-            // «Уже в облаке» — только при наличии записи local_cloud именно
-            // для этого файла, а не по совпадению имени и размера (B-01).
-            if (isUploadedLocally(uploadedLocal, item)) {
+            // «Уже в облаке»: подтверждённая выгрузка (local_cloud), точная
+            // скачанная копия или файл из служебной папки, однозначно
+            // найденный в индексе облака. Переносим только файлы с реальной
+            // записью local_cloud — у остальных новый путь привязывать не к чему.
+            const ownLink = isUploadedLocally(uploadedLocal, item)
+              ? (uploadedLinkFor(uploadedLocal, item) ?? null)
+              : null;
+            const inCloud = isInCloud(cloudMatch, item);
+            if (inCloud) {
               skipped++;
               bumpProgress(item.name, " (уже в облаке)");
-              const link = uploadedLocal.get(item.uri);
+              const link = ownLink;
               if (s.moveAfterUpload && !alreadyInUploadedDir && link?.docKey) {
                 try {
                   const moved = await moveFileToDir(
@@ -1070,12 +1383,13 @@ export default function DeviceTabScreen() {
 
     // Копии в Pictures/vkCloud удаляем одним пакетным вызовом (P-02):
     // иначе на Android 11+ будет системный диалог на каждый файл.
-    const vkCloudItems = toDeleteLocal.filter((m) =>
-      m.uri.startsWith(VK_CLOUD_DIR),
-    );
-    const otherItems = toDeleteLocal.filter(
-      (m) => !m.uri.startsWith(VK_CLOUD_DIR),
-    );
+    // Сравниваем канонические пути: Directory.list() кодирует пробелы и
+    // кириллицу, а VK_CLOUD_DIR записан обычной строкой.
+    const vkCloudPrefix = `${normalizeLocalUri(VK_CLOUD_DIR)}/`;
+    const isVkCloudItem = (uri: string) =>
+      normalizeLocalUri(uri).startsWith(vkCloudPrefix);
+    const vkCloudItems = toDeleteLocal.filter((m) => isVkCloudItem(m.uri));
+    const otherItems = toDeleteLocal.filter((m) => !isVkCloudItem(m.uri));
 
     if (vkCloudItems.length) {
       try {
@@ -1128,8 +1442,8 @@ export default function DeviceTabScreen() {
 
   // Стабильные пропсы FlashList v2: мемоизация extraData/строк/заголовка (P-11).
   const listExtraData = useMemo(
-    () => ({ selectMode, selected, uploadedLocal }),
-    [selectMode, selected, uploadedLocal],
+    () => ({ selectMode, selected, cloudMatch }),
+    [selectMode, selected, cloudMatch],
   );
 
   const listHeader = useMemo(
@@ -1157,7 +1471,7 @@ export default function DeviceTabScreen() {
   const renderMediaItem = useCallback(
     ({ item, index }: { item: MediaEntry; index: number }) => {
       const isSelected = selected.has(item.uri);
-      const inCloud = isUploadedLocally(uploadedLocal, item);
+      const inCloud = isInCloud(cloudMatch, item);
       return (
         <Pressable
           style={{ width: itemSize, height: itemSize, padding: 1.5 }}
@@ -1217,7 +1531,7 @@ export default function DeviceTabScreen() {
       selectMode,
       selected,
       toggleItem,
-      uploadedLocal,
+      cloudMatch,
     ],
   );
 

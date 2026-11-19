@@ -1,8 +1,9 @@
 import { Ionicons } from "@expo/vector-icons";
+import { useEventListener } from "expo";
 import { Image } from "expo-image";
 import { Stack, useRouter } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -29,6 +30,7 @@ import {
   loadSettings,
   removeCloudDocByDocKey,
   removeLocalCloudLink,
+  updateCloudDocUrls,
 } from "../lib/db";
 import {
   deleteDownloaded,
@@ -39,6 +41,8 @@ import {
   isDocDownloaded,
   VK_CLOUD_DIR,
 } from "../lib/downloads";
+import { extFromName } from "../lib/downloadName";
+import { normalizeLocalUri } from "../lib/localUri";
 import {
   clearViewerSession,
   getViewerSession,
@@ -46,9 +50,19 @@ import {
   setViewerItems,
   ViewerItem,
 } from "../lib/viewerStore";
-import { deleteChatMessage, formatBytes } from "../lib/vk";
+import { deleteChatMessage, formatBytes, refreshDocUrl } from "../lib/vk";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
+const PHOTO_EXTS = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "heic",
+  "heif",
+  "gif",
+]);
+const MEDIA_EXTS = new Set([...PHOTO_EXTS, ...VIDEO_EXTS]);
 
 function ZoomableImage({
   uri,
@@ -56,12 +70,14 @@ function ZoomableImage({
   height,
   isZoomed,
   onZoomChange,
+  onError,
 }: {
   uri: string;
   width: number;
   height: number;
   isZoomed: boolean;
   onZoomChange: (zoomed: boolean) => void;
+  onError?: () => void;
 }) {
   const scale = useSharedValue(1);
   const savedScale = useSharedValue(1);
@@ -169,7 +185,12 @@ function ZoomableImage({
   return (
     <GestureDetector gesture={composed}>
       <Animated.View style={[{ width, height }, styles.center, animStyle]}>
-        <Image source={{ uri }} style={styles.media} contentFit="contain" />
+        <Image
+          source={{ uri }}
+          style={styles.media}
+          contentFit="contain"
+          onError={onError}
+        />
       </Animated.View>
     </GestureDetector>
   );
@@ -184,14 +205,22 @@ function ActiveVideoSlide({
   uri,
   width,
   height,
+  onError,
 }: {
   uri: string;
   width: number;
   height: number;
+  onError?: () => void;
 }) {
   const player = useVideoPlayer(uri, (p) => {
     p.loop = false;
     p.play();
+  });
+
+  // Протухшая ссылка VK проявляется как status === 'error': один раз
+  // пробуем обновить её в родительском экране.
+  useEventListener(player, "statusChange", ({ status }) => {
+    if (status === "error") onError?.();
   });
 
   return (
@@ -211,11 +240,13 @@ function VideoSlide({
   width,
   height,
   isActive,
+  onError,
 }: {
   uri: string;
   width: number;
   height: number;
   isActive: boolean;
+  onError?: () => void;
 }) {
   if (!isActive) {
     return (
@@ -225,7 +256,14 @@ function VideoSlide({
     );
   }
 
-  return <ActiveVideoSlide uri={uri} width={width} height={height} />;
+  return (
+    <ActiveVideoSlide
+      uri={uri}
+      width={width}
+      height={height}
+      onError={onError}
+    />
+  );
 }
 
 export default function ViewerScreen() {
@@ -250,6 +288,50 @@ export default function ViewerScreen() {
   } | null>(null);
 
   const current = items[activeIndex];
+  const itemsRef = useRef(items);
+  // Одна попытка обновления на документ: битый файл не должен вызывать
+  // бесконечный цикл «ошибка → refresh → та же ошибка».
+  const refreshAttemptedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  /**
+   * Временная ссылка VK протухает. Если картинка/видео не загрузились,
+   * один раз запрашиваем свежий url, сохраняем его в cloud_docs и
+   * подменяем в текущей сессии просмотра.
+   */
+  const refreshStaleUrl = useCallback(async (item: ViewerItem | undefined) => {
+    if (!item || item.isLocal || !item.docKey || !item.msgId) return;
+    const docKey = item.docKey;
+    if (refreshAttemptedRef.current.has(docKey)) return;
+    refreshAttemptedRef.current.add(docKey);
+
+    try {
+      const s = await loadSettings();
+      if (!s.vkToken || !s.peerId) return;
+      const fresh = await refreshDocUrl(
+        s.vkToken,
+        Number(s.peerId),
+        item.msgId,
+        docKey,
+      );
+      if (!fresh || fresh === item.url) return;
+
+      await updateCloudDocUrls([{ docKey, url: fresh }]);
+      const next = itemsRef.current.map((it) =>
+        it.docKey === docKey ? { ...it, url: fresh } : it,
+      );
+      itemsRef.current = next;
+      setItems(next);
+      setViewerItems(next);
+    } catch (error) {
+      if (__DEV__) {
+        console.warn("refreshStaleUrl failed:", error);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -314,10 +396,20 @@ export default function ViewerScreen() {
     setDownloading(true);
     setDownloadPct(0);
     try {
-      const ok = await ensureDownloadPermission();
-      if (!ok) {
-        Alert.alert("Нет доступа", "Разреши сохранение в галерею.");
-        return;
+      // Медиа требует доступа к галерее; для документов (PDF/ZIP) достаточно
+      // записи в Pictures/vkCloud, которую проверит сам downloadDocToVkCloud.
+      const ext = ((current.ext ?? "") || extFromName(current.title))
+        .toLowerCase();
+      const isMediaFile = MEDIA_EXTS.has(ext);
+      if (isMediaFile) {
+        const ok = await ensureDownloadPermission();
+        if (!ok) {
+          Alert.alert(
+            "Нет доступа",
+            "Разреши сохранение в галерею или выдай «Доступ ко всем файлам» в настройках Android.",
+          );
+          return;
+        }
       }
 
       if (current.docKey) {
@@ -387,7 +479,9 @@ export default function ViewerScreen() {
       });
       if (!confirmed) return;
 
-      const isVkCloud = current.url.startsWith(VK_CLOUD_DIR);
+      const isVkCloud = normalizeLocalUri(current.url).startsWith(
+        `${normalizeLocalUri(VK_CLOUD_DIR)}/`,
+      );
       if (isVkCloud) {
         // Точный URI, а не имя файла: одноимённых копий может быть много (B-02).
         const res = await deleteDownloaded([{ localUri: current.url }]);
@@ -542,6 +636,9 @@ export default function ViewerScreen() {
               width={width}
               height={stageHeight}
               isActive={index === activeIndex}
+              onError={() => {
+                void refreshStaleUrl(item);
+              }}
             />
           ) : (
             <ZoomableImage
@@ -550,6 +647,9 @@ export default function ViewerScreen() {
               height={stageHeight}
               isZoomed={isZoomed && index === activeIndex}
               onZoomChange={handleZoomChange}
+              onError={() => {
+                void refreshStaleUrl(item);
+              }}
             />
           );
         }}

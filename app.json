@@ -42,7 +42,12 @@
       ],
       "expo-video",
       "expo-sqlite",
-      "expo-media-library",
+      [
+        "expo-media-library",
+        {
+          "granularPermissions": ["photo", "video"]
+        }
+      ],
       "./plugins/withStorageAccess",
       "expo-secure-store"
     ],

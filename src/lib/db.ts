@@ -1,5 +1,6 @@
 import * as SecureStore from "expo-secure-store";
 import * as SQLite from "expo-sqlite";
+import { localUriKey } from "./localUri";
 
 export interface AppSettings {
   vkToken: string;
@@ -157,6 +158,7 @@ export async function initDb(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_cloud_date ON cloud_docs(date DESC);
     CREATE INDEX IF NOT EXISTS idx_cloud_match ON cloud_docs(title, size);
     CREATE INDEX IF NOT EXISTS idx_cloud_msg ON cloud_docs(msg_id);
+    CREATE INDEX IF NOT EXISTS idx_cloud_size ON cloud_docs(size);
     CREATE TABLE IF NOT EXISTS doc_tags (
       doc_key TEXT NOT NULL,
       tag TEXT NOT NULL,
@@ -655,7 +657,9 @@ export async function getUploadedLocalMap(): Promise<
     { size: number; mtime: number; docKey: string; msgId: number }
   >();
   for (const r of rows) {
-    map.set(r.local_path, {
+    // Ключ всегда в каноническом (декодированном) виде: новый expo-file-system
+    // отдаёт %-кодированные пути, а старая запись могла сохранить обычный.
+    map.set(localUriKey(r.local_path), {
       size: Number(r.size),
       mtime: Number(r.mtime),
       docKey: r.doc_key,
@@ -673,7 +677,7 @@ export async function saveLocalCloudLink(
     `INSERT OR REPLACE INTO local_cloud
      (local_path, size, mtime, doc_key, msg_id, verified_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-    link.local_path,
+    localUriKey(link.local_path),
     link.size,
     link.mtime,
     link.doc_key,
@@ -684,7 +688,169 @@ export async function saveLocalCloudLink(
 
 export async function removeLocalCloudLink(localPath: string): Promise<void> {
   const db = await getDb();
-  await db.runAsync("DELETE FROM local_cloud WHERE local_path = ?", localPath);
+  const key = localUriKey(localPath);
+
+  // Быстрый путь: строка уже сохранена в каноническом виде.
+  const exact = await db.getAllAsync<{ local_path: string }>(
+    "SELECT local_path FROM local_cloud WHERE local_path = ? OR local_path = ?",
+    localPath,
+    key,
+  );
+  if (exact.length) {
+    for (const row of exact) {
+      await db.runAsync(
+        "DELETE FROM local_cloud WHERE local_path = ?",
+        row.local_path,
+      );
+    }
+    return;
+  }
+
+  // В базе могли остаться строки, сохранённые старой версией приложения в
+  // другом кодировании (%20/кириллица). Удаляем все варианты одного файла,
+  // иначе после переноса останется «призрачная» связь со старым путём.
+  const rows = await db.getAllAsync<{ local_path: string }>(
+    "SELECT local_path FROM local_cloud",
+  );
+  const targets = rows
+    .filter((r) => localUriKey(r.local_path) === key)
+    .map((r) => r.local_path);
+  for (const target of targets) {
+    await db.runAsync("DELETE FROM local_cloud WHERE local_path = ?", target);
+  }
+}
+
+export interface DownloadedLocalRef {
+  size: number;
+  docKey: string;
+  msgId: number;
+  /** Фактическое имя файла в папке (может отличаться от названия документа). */
+  fileName: string;
+}
+
+/**
+ * Копии документов облака на устройстве (Pictures/vkCloud).
+ *
+ * Ключ — URI из cloud_downloads, но для медиа он приходит из MediaLibrary и
+ * может не совпадать с file://-путём, который видит вкладка «Устройство»
+ * (content:// или другой путь). Поэтому рядом отдаётся file_name — точное имя
+ * файла на диске, по нему вызывающая сторона сопоставляет копию надёжно.
+ */
+export async function getDownloadedLocalMap(): Promise<
+  Map<string, DownloadedLocalRef>
+> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{
+    local_uri: string;
+    file_name: string;
+    size: number | null;
+    doc_key: string;
+    msg_id: number | null;
+  }>(
+    `SELECT d.local_uri, d.file_name, c.size AS size, d.doc_key, c.msg_id AS msg_id
+     FROM cloud_downloads d
+     LEFT JOIN cloud_docs c ON c.doc_key = d.doc_key
+     WHERE d.local_uri <> ''`,
+  );
+  const map = new Map<string, DownloadedLocalRef>();
+  for (const r of rows) {
+    // MediaStore отдаёт некодированные пути, новый expo-file-system — %-коди-
+    // рованные. Ключ приводим к одному виду, иначе одна и та же копия
+    // выглядит как два разных файла.
+    map.set(localUriKey(r.local_uri), {
+      size: Number(r.size ?? 0),
+      docKey: r.doc_key,
+      msgId: Number(r.msg_id ?? 0),
+      fileName: String(r.file_name ?? ""),
+    });
+  }
+  return map;
+}
+
+/**
+ * Индекс облачных документов по паре «имя|размер» для файлов, которые уже
+ * лежат в служебных папках (Pictures/vkUploaded, Pictures/vkCloud), но потеряли
+ * запись local_cloud или cloud_downloads (старая версия приложения, смена чата,
+ * переустановка).
+ *
+ * Дубликаты в облаке (один файл выгружен несколько раз) не мешают: для отметки
+ * «файл есть в облаке» достаточно самого факта совпадения, поэтому из группы
+ * берётся самый свежий документ. В память попадает по одной строке на пару.
+ */
+export async function getCloudDocNameIndex(): Promise<
+  Map<string, { docKey: string; msgId: number }>
+> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{
+    doc_key: string;
+    msg_id: number;
+    title_lc: string;
+    size: number;
+  }>(
+    `SELECT d.doc_key, d.msg_id, d.title_lc, d.size
+     FROM cloud_docs d
+     WHERE d.msg_id = (
+       SELECT MAX(c.msg_id)
+       FROM cloud_docs c
+       WHERE c.title_lc = d.title_lc AND c.size = d.size
+     )`,
+  );
+
+  const index = new Map<string, { docKey: string; msgId: number }>();
+  for (const r of rows) {
+    const key = `${String(r.title_lc ?? "").toLowerCase()}|${Number(r.size ?? 0)}`;
+    index.set(key, {
+      docKey: r.doc_key,
+      msgId: Number(r.msg_id ?? 0),
+    });
+  }
+  return index;
+}
+
+/**
+ * Резервный индекс облака по размеру файла. Нужен копиям, чьё имя на диске не
+ * совпадает с названием документа (например, фото скачано браузером под
+ * сгенерированным именем, а в облаке лежит тот же файл под другим названием).
+ *
+ * Значение null — под размер подходят документы с РАЗНЫМИ именами, то есть
+ * совпадение неоднозначно; в этом случае метку «есть в облаке» ставить нельзя.
+ * Одинаковые имена с одним размером (повторная выгрузка) неоднозначности не
+ * создают — это всё равно один и тот же файл.
+ */
+export async function getCloudDocSizeIndex(): Promise<
+  Map<number, { docKey: string; msgId: number } | null>
+> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{
+    size: number;
+    titles: number;
+    doc_key: string;
+    msg_id: number;
+  }>(
+    `SELECT c.size, c.doc_key, c.msg_id, g.titles
+     FROM cloud_docs c
+     JOIN (
+       SELECT size,
+              MAX(msg_id) AS max_id,
+              COUNT(DISTINCT title_lc) AS titles
+       FROM cloud_docs
+       WHERE size > 0
+       GROUP BY size
+     ) g ON g.size = c.size AND g.max_id = c.msg_id`,
+  );
+
+  const index = new Map<number, { docKey: string; msgId: number } | null>();
+  for (const r of rows) {
+    const size = Number(r.size ?? 0);
+    if (size <= 0) continue;
+    index.set(
+      size,
+      Number(r.titles ?? 0) <= 1
+        ? { docKey: r.doc_key, msgId: Number(r.msg_id ?? 0) }
+        : null,
+    );
+  }
+  return index;
 }
 
 // ---------------------------------------------------------------------------
@@ -707,11 +873,20 @@ export async function getCloudDownloadByUri(
   localUri: string,
 ): Promise<CloudDownloadRow | null> {
   const db = await getDb();
+  const key = localUriKey(localUri);
   const row = await db.getFirstAsync<CloudDownloadRow>(
-    "SELECT * FROM cloud_downloads WHERE local_uri = ? LIMIT 1",
+    "SELECT * FROM cloud_downloads WHERE local_uri = ? OR local_uri = ? LIMIT 1",
     localUri,
+    key,
   );
-  return row ?? null;
+  if (row) return row;
+
+  // Старые записи могли сохранить путь в %-кодированном виде — сравниваем
+  // канонические ключи, а не строки целиком.
+  const rows = await db.getAllAsync<CloudDownloadRow>(
+    "SELECT * FROM cloud_downloads",
+  );
+  return rows.find((r) => localUriKey(r.local_uri) === key) ?? null;
 }
 
 export async function getCloudDownloadByName(
@@ -737,7 +912,7 @@ export async function saveCloudDownload(row: CloudDownloadRow): Promise<void> {
      (doc_key, local_uri, asset_id, file_name, downloaded_at)
      VALUES (?, ?, ?, ?, ?)`,
     row.doc_key,
-    row.local_uri,
+    localUriKey(row.local_uri),
     row.asset_id,
     row.file_name,
     row.downloaded_at,

@@ -1,7 +1,20 @@
 import { Directory, File, Paths } from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
 import * as MediaLibrary from "expo-media-library/legacy";
+import { PermissionsAndroid, Platform } from "react-native";
 import { createMutex, runPool } from "./concurrency";
+import {
+  extFromName,
+  getSafeDownloadName,
+  repairDownloadName,
+} from "./downloadName";
+import {
+  FILE_SCHEME,
+  localUriKey,
+  normalizeLocalUri,
+  toFileUri,
+  toLocalPath,
+} from "./localUri";
 import {
   CloudDownloadRow,
   getCloudDownload,
@@ -18,7 +31,6 @@ import { normalizeVkUrl, refreshDocUrl } from "./vk";
 export const VK_CLOUD_DIR = "file:///storage/emulated/0/Pictures/vkCloud";
 const VK_CLOUD_PATH = "/storage/emulated/0/Pictures/vkCloud";
 const ALBUM_NAME = "vkCloud";
-const FILE_SCHEME = "file://";
 /** Сколько ждём прогресса скачивания, прежде чем считать его зависшим (S-07). */
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
 
@@ -38,88 +50,8 @@ const PHOTO_SET = new Set([
 ]);
 const VIDEO_SET = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 
-/** Предел длины имени по UTF-8 байтам: суффикс `_doc...` тоже должен влезть в 255 (B-19). */
-const MAX_FILE_NAME_BYTES = 180;
-
-function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (code <= 0x7f) bytes += 1;
-    else if (code <= 0x7ff) bytes += 2;
-    else if (code <= 0xffff) bytes += 3;
-    else bytes += 4;
-  }
-  return bytes;
-}
-
-/** Обрезает строку по границе символа, не разрывая UTF-8 последовательность. */
-function truncateUtf8(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
-  let bytes = 0;
-  let out = "";
-  for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
-    if (bytes + size > maxBytes) break;
-    bytes += size;
-    out += ch;
-  }
-  return out;
-}
-
-export function getSafeDownloadName(title: string, ext?: string): string {
-  const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
-  // Управляющие символы ломают имена, а ведущие точки создают скрытые файлы
-  // на Android/Linux (B-19).
-  let base = String(title ?? "")
-    .replace(/[\x00-\x1f\x7f]/g, "")
-    .replace(/[\\/:*?"<>|]/g, "_")
-    .trim()
-    .replace(/^\.+/, "")
-    .trim();
-  if (!base) base = "file";
-
-  // Если расширение не передали явно — сохраняем то, что уже есть в имени,
-  // чтобы обрезка по байтам не съела `.ext` (B-19).
-  let effectiveExt = cleanExt;
-  if (!effectiveExt) {
-    const tail = base.match(/\.([a-z0-9]{1,10})$/i);
-    if (tail) effectiveExt = tail[1].toLowerCase();
-  }
-
-  const hasExt =
-    !!effectiveExt && base.toLowerCase().endsWith(`.${effectiveExt}`);
-  const suffix = hasExt
-    ? ""
-    : effectiveExt
-      ? `.${effectiveExt}`
-      : "";
-  let stem = hasExt
-    ? base.slice(0, base.length - (effectiveExt.length + 1))
-    : base;
-
-  const maxStemBytes = Math.max(1, MAX_FILE_NAME_BYTES - utf8ByteLength(suffix));
-  stem = truncateUtf8(stem, maxStemBytes).trim().replace(/^\.+/, "").trim();
-  if (!stem) stem = "file";
-  if (utf8ByteLength(stem) > maxStemBytes) {
-    stem = truncateUtf8(stem, maxStemBytes) || "file";
-  }
-
-  return `${stem}${suffix}`;
-}
-
-function toFileUri(uri: string): string {
-  if (!uri) return "";
-  if (uri.startsWith(FILE_SCHEME)) return uri;
-  if (uri.startsWith("/")) return `${FILE_SCHEME}${uri}`;
-  return uri;
-}
-
-function toLocalPath(uri: string): string {
-  if (!uri) return "";
-  return uri.startsWith(FILE_SCHEME) ? uri.slice(FILE_SCHEME.length) : uri;
-}
+/** Android 13+ запрашиваем только фото и видео: аудио приложению не нужно. */
+const MEDIA_GRANULAR: MediaLibrary.GranularPermission[] = ["photo", "video"];
 
 function isInsideVkCloud(uri: string): boolean {
   const path = toLocalPath(uri);
@@ -159,7 +91,7 @@ export interface DeleteDownloadTarget {
 
 /** Точная локальная копия ещё существует на устройстве? */
 function localCopyExists(row: CloudDownloadRow): boolean {
-  const uri = row.local_uri ?? "";
+  const uri = normalizeLocalUri(row.local_uri ?? "");
   if (!uri) return false;
   if (!uri.startsWith(FILE_SCHEME)) {
     // iOS ph:// — проверяем хотя бы наличие asset id.
@@ -226,7 +158,7 @@ type LocalCopyStatus = "present" | "missing" | "error";
 async function localCopyStatusAsync(
   row: CloudDownloadRow,
 ): Promise<LocalCopyStatus> {
-  const uri = row.local_uri ?? "";
+  const uri = normalizeLocalUri(row.local_uri ?? "");
   if (!uri) return "missing";
   if (!uri.startsWith(FILE_SCHEME)) {
     return row.asset_id ? "present" : "missing";
@@ -261,7 +193,11 @@ async function resolveDownloadName(
   if (!docKey) return base;
 
   const own = await getCloudDownload(docKey);
-  if (own?.file_name) return own.file_name;
+  if (own?.file_name) {
+    // Старые версии могли сохранить имя без расширения — MediaStore такое
+    // отклоняет, поэтому пересобираем имя из названия/типа документа.
+    return repairDownloadName(own.file_name, base);
+  }
 
   const owner = await getCloudDownloadByName(base);
   if (!owner || owner.doc_key === docKey) return base;
@@ -269,12 +205,87 @@ async function resolveDownloadName(
   return withDocSuffix(base, docKey);
 }
 
-
+/**
+ * Разрешения на сохранение в галерею/общую память с учётом версии Android.
+ * Android 7–9 требует READ+WRITE_EXTERNAL_STORAGE, Android 10 — доступ к
+ * медиатеке, Android 13+ — READ_MEDIA_IMAGES/VIDEO (возможен частичный доступ).
+ */
 export async function ensureDownloadPermission(): Promise<boolean> {
-  const perm = await MediaLibrary.getPermissionsAsync(true);
-  if (perm.granted) return true;
-  const req = await MediaLibrary.requestPermissionsAsync(true);
-  return req.granted;
+  try {
+    if (Platform.OS !== "android") {
+      const perm = await MediaLibrary.getPermissionsAsync(false, MEDIA_GRANULAR);
+      if (perm.granted || perm.accessPrivileges === "limited") return true;
+      const req = await MediaLibrary.requestPermissionsAsync(
+        false,
+        MEDIA_GRANULAR,
+      );
+      return req.granted || req.accessPrivileges === "limited";
+    }
+
+    const api = Number(Platform.Version) || 0;
+
+    if (api >= 33) {
+      // Android 13–15+: только фото/видео, аудио приложению не нужно.
+      // На Android 14+ пользователь может выбрать «Избранные» — limited
+      // достаточно для записи собственных файлов.
+      const perm = await MediaLibrary.getPermissionsAsync(
+        false,
+        MEDIA_GRANULAR,
+      );
+      if (perm.granted || perm.accessPrivileges === "limited") return true;
+      const req = await MediaLibrary.requestPermissionsAsync(
+        false,
+        MEDIA_GRANULAR,
+      );
+      if (req.granted || req.accessPrivileges === "limited") return true;
+      // «Доступ ко всем файлам» (MANAGE_EXTERNAL_STORAGE) тоже позволяет
+      // сохранить файл: ниже сработает прямая запись/fallback.
+      return canWriteToVkCloudDir();
+    }
+
+    if (api >= 29) {
+      // Android 10–12: MediaStore пишет без WRITE, достаточно доступа к медиа.
+      // granularPermissions на этих версиях игнорируется, но не запрашивает
+      // лишнее аудио на Android 13+.
+      const perm = await MediaLibrary.getPermissionsAsync(
+        false,
+        MEDIA_GRANULAR,
+      );
+      if (perm.granted || perm.accessPrivileges === "limited") return true;
+      const req = await MediaLibrary.requestPermissionsAsync(
+        false,
+        MEDIA_GRANULAR,
+      );
+      if (req.granted || req.accessPrivileges === "limited") return true;
+      return canWriteToVkCloudDir();
+    }
+
+    // Android 7–9: запись в общую память невозможна без WRITE (+READ для
+    // индексации файла в MediaStore).
+    const read = await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
+    );
+    const write = await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+    );
+    if (read && write) return true;
+
+    const res = await PermissionsAndroid.requestMultiple([
+      PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE,
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+    ]);
+    const granted =
+      res[PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE] ===
+        PermissionsAndroid.RESULTS.GRANTED &&
+      res[PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE] ===
+        PermissionsAndroid.RESULTS.GRANTED;
+    return granted || canWriteToVkCloudDir();
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("ensureDownloadPermission failed:", error);
+    }
+    return false;
+  }
 }
 
 class HttpStatusError extends Error {
@@ -295,51 +306,96 @@ function extractHttpStatus(err: unknown): number {
 }
 
 /**
- * Кладёт медиа в альбом vkCloud без перемещения между альбомами (B-03).
- * На Android 11+ move/addAssetsToAlbum требует подтверждения пользователя
- * на КАЖДЫЙ файл, поэтому используем createAssetAsync(src, album) и
- * createAlbumAsync(name, undefined, false, srcUri).
+ * Проверка и запрос WRITE на Android 7–9/10 (на 11+ доступ проверяется записью).
  */
-async function saveMediaToAlbum(
-  srcUri: string,
-  safeName: string,
-): Promise<{ assetId: string | null; localUri: string; fileName: string }> {
-  const existing = await MediaLibrary.getAlbumAsync(ALBUM_NAME);
-  if (existing) {
-    const asset = await MediaLibrary.createAssetAsync(srcUri, existing);
-    return {
-      assetId: asset.id ?? null,
-      localUri: toFileUri(asset.uri),
-      fileName: asset.filename || safeName,
-    };
-  }
-
-  let album: MediaLibrary.Album | null = null;
+async function ensureLegacyStorageWrite(): Promise<boolean> {
+  if (Platform.OS !== "android") return false;
+  const api = Number(Platform.Version) || 0;
+  if (api >= 30) return true;
   try {
-    // Альбом создаётся сразу с файлом внутри — без отдельного перемещения.
-    album = await MediaLibrary.createAlbumAsync(
-      ALBUM_NAME,
-      undefined,
-      false,
-      srcUri,
+    const granted = await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
     );
+    if (granted) return true;
+    const res = await PermissionsAndroid.request(
+      PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE,
+    );
+    return res === PermissionsAndroid.RESULTS.GRANTED;
   } catch {
-    album = null;
+    return false;
   }
+}
 
-  if (!album) {
-    // Fallback для платформ, где initialAssetLocalUri не поддерживается.
-    const asset = await MediaLibrary.createAssetAsync(srcUri);
-    await MediaLibrary.createAlbumAsync(ALBUM_NAME, asset, false);
-    return {
-      assetId: asset.id ?? null,
-      localUri: toFileUri(asset.uri),
-      fileName: asset.filename || safeName,
-    };
+let vkCloudWritable = false;
+
+/**
+ * Реальная запись в Pictures/vkCloud: на Android 11+ обычный WRITE не даёт
+ * доступа к чужой папке, поэтому проверяем именно создание файла. Успех
+ * кешируем, отказ — нет (пользователь мог только что выдать «Все файлы»).
+ */
+export async function canWriteToVkCloudDir(force = false): Promise<boolean> {
+  if (!force && vkCloudWritable) return true;
+  if (Platform.OS !== "android") return false;
+  if (!(await ensureLegacyStorageWrite())) return false;
+  try {
+    const dir = new Directory(VK_CLOUD_DIR);
+    if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+    const probe = new File(dir, `.write_probe_${Date.now()}.tmp`);
+    probe.create({ overwrite: true });
+    try {
+      probe.delete();
+    } catch {}
+    vkCloudWritable = true;
+    return true;
+  } catch (error) {
+    // Разрешение могли отозвать или хранилище стало недоступно — больше не
+    // считаем каталог гарантированно записываемым.
+    vkCloudWritable = false;
+    if (__DEV__) {
+      console.warn("canWriteToVkCloudDir failed:", error);
+    }
+    return false;
   }
+}
 
-  // createAlbumAsync вернул только альбом — находим созданный ассет,
-  // чтобы хранить его точный id для удаления строго по нему (B-02).
+/** Копирует временный файл в Pictures/vkCloud под финальным именем. */
+async function copyToVkCloud(
+  srcUri: string,
+  fileName: string,
+): Promise<string | null> {
+  if (!(await canWriteToVkCloudDir())) return null;
+  try {
+    const dir = new Directory(VK_CLOUD_DIR);
+    dir.create({ intermediates: true, idempotent: true });
+    const dest = new File(dir, fileName);
+    if (dest.exists) dest.delete();
+    await new File(srcUri).copy(dest);
+    if (!dest.exists) return null;
+    return normalizeLocalUri(dest.uri);
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("copyToVkCloud failed:", error);
+    }
+    return null;
+  }
+}
+
+function savedFromAsset(
+  asset: MediaLibrary.Asset,
+  safeName: string,
+): { assetId: string | null; localUri: string; fileName: string } {
+  return {
+    assetId: asset.id ?? null,
+    localUri: asset.uri ? normalizeLocalUri(asset.uri) : "",
+    fileName: asset.filename || safeName,
+  };
+}
+
+/** Ищет ассет в альбоме; ошибки доступа не должны ломать скачивание. */
+async function findAlbumAsset(
+  album: MediaLibrary.Album,
+  safeName: string,
+): Promise<MediaLibrary.Asset | null> {
   try {
     const page = await MediaLibrary.getAssetsAsync({
       album,
@@ -347,29 +403,135 @@ async function saveMediaToAlbum(
       mediaType: ["photo", "video"],
       sortBy: "creationTime",
     });
-    const matches = page.assets
-      .filter((a) => a.filename.toLowerCase() === safeName.toLowerCase())
-      .sort((a, b) => b.creationTime - a.creationTime);
-    const asset = matches[0];
-    if (asset) {
-      return {
-        assetId: asset.id ?? null,
-        localUri: toFileUri(asset.uri),
-        fileName: asset.filename || safeName,
-      };
+    const target = safeName.toLowerCase();
+    return (
+      (page.assets ?? [])
+        .filter((a) => (a.filename ?? "").toLowerCase() === target)
+        .sort((a, b) => b.creationTime - a.creationTime)[0] ?? null
+    );
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("findAlbumAsset failed:", error);
     }
-  } catch {}
+    return null;
+  }
+}
 
-  // Ассет не нашли в альбоме, но на Android файл всё равно лежит в
-  // Pictures/vkCloud/<name> — сохраняем точный путь, чтобы не потерять учёт.
-  const guessUri = `${VK_CLOUD_DIR}/${safeName}`;
+/** Пытается сохранить медиа через MediaLibrary; null — если не получилось. */
+async function trySaveToAlbum(
+  srcUri: string,
+  safeName: string,
+): Promise<{ assetId: string | null; localUri: string; fileName: string } | null> {
+  let album: MediaLibrary.Album | null = null;
   try {
-    if (new File(guessUri).exists) {
-      return { assetId: null, localUri: guessUri, fileName: safeName };
+    album = await MediaLibrary.getAlbumAsync(ALBUM_NAME);
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("getAlbumAsync failed:", error);
     }
-  } catch {}
+    album = null;
+  }
 
-  return { assetId: null, localUri: "", fileName: safeName };
+  if (album) {
+    try {
+      const asset = await MediaLibrary.createAssetAsync(srcUri, album);
+      if (asset?.uri) return savedFromAsset(asset, safeName);
+    } catch (error) {
+      // Android 13–15: при частичном доступе запись в существующий альбом
+      // может быть запрещена — ниже пробуем создать ассет без альбома.
+      if (__DEV__) {
+        console.warn("createAssetAsync(album) failed:", error);
+      }
+    }
+  }
+
+  let albumCreated = false;
+  try {
+    // Альбом создаётся сразу с файлом внутри — без отдельного перемещения.
+    const created = await MediaLibrary.createAlbumAsync(
+      ALBUM_NAME,
+      undefined,
+      false,
+      srcUri,
+    );
+    albumCreated = true;
+    const asset = await findAlbumAsset(created, safeName);
+    if (asset?.uri) return savedFromAsset(asset, safeName);
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("createAlbumAsync failed:", error);
+    }
+  }
+
+  // Если альбом уже создан, файл лежит в Pictures/vkCloud — повторный
+  // createAssetAsync сделал бы дубликат. Его отсутствие в getAssetsAsync
+  // на Android 7–9 означает лишь задержку индексации MediaStore.
+  if (!albumCreated) {
+    try {
+      // Последняя попытка: ассет в общий альбом, затем — в vkCloud.
+      const asset = await MediaLibrary.createAssetAsync(srcUri);
+      if (asset?.uri) {
+        try {
+          const target = await MediaLibrary.getAlbumAsync(ALBUM_NAME);
+          if (target) {
+            await MediaLibrary.addAssetsToAlbumAsync([asset], target, false);
+          }
+        } catch {}
+        return savedFromAsset(asset, safeName);
+      }
+    } catch (error) {
+      if (__DEV__) {
+        console.warn("createAssetAsync(default) failed:", error);
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Кладёт медиа в альбом vkCloud без перемещения между альбомами (B-03).
+ * На Android 11+ move/addAssetsToAlbum требует подтверждения пользователя
+ * на КАЖДЫЙ файл, поэтому используем createAssetAsync(src, album) и
+ * createAlbumAsync(name, undefined, false, srcUri).
+ *
+ * Если MediaStore не принял файл (HEIC/HEIF, MKV/AVI на старых Android,
+ * ограниченный доступ или Android 7–9 без мгновенной индексации) — файл
+ * копируется прямо в Pictures/vkCloud. Пустой local_uri не возвращаем:
+ * иначе запись «скачано» станет призраком.
+ */
+async function saveMediaToAlbum(
+  srcUri: string,
+  safeName: string,
+): Promise<{ assetId: string | null; localUri: string; fileName: string }> {
+  const viaLibrary = await trySaveToAlbum(srcUri, safeName);
+  if (viaLibrary?.localUri) return viaLibrary;
+
+  // Android 7–9 индексирует новый файл в MediaStore не мгновенно, поэтому
+  // после успешного createAlbumAsync файл может ещё не попадать в
+  // getAssetsAsync. Проверяем сам путь в Pictures/vkCloud с небольшой паузой.
+  // File(dir, name) кодирует пробелы/кириллицу так же, как Directory.list().
+  const guessUri = new File(new Directory(VK_CLOUD_DIR), safeName).uri;
+  if (await waitForLocalFile(guessUri, 800)) {
+    return {
+      assetId: viaLibrary?.assetId ?? null,
+      localUri: normalizeLocalUri(guessUri),
+      fileName: safeName,
+    };
+  }
+
+  const copied = await copyToVkCloud(srcUri, safeName);
+  if (copied) {
+    return {
+      assetId: viaLibrary?.assetId ?? null,
+      localUri: copied,
+      fileName: safeName,
+    };
+  }
+
+  throw new Error(
+    "Не удалось сохранить файл в Pictures/vkCloud. Выдайте разрешение «Доступ ко всем файлам» в настройках Android и повторите скачивание.",
+  );
 }
 
 
@@ -392,11 +554,27 @@ export async function downloadDocToVkCloud(
   }
 
   const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
-  const isMedia = PHOTO_SET.has(cleanExt) || VIDEO_SET.has(cleanExt);
   let fileName = await resolveDownloadName(docKey, title, ext);
+  // Расширение могло прийти не в ext, а только в названии/сохранённом имени.
+  // Без этого HEIC/MKV и т. п. уходили в ветку «не-медиа» и не попадали в
+  // галерею (и, хуже, createAssetAsync вызывался без расширения).
+  const effectiveExt =
+    cleanExt || extFromName(fileName) || extFromName(title);
+  const isMedia = PHOTO_SET.has(effectiveExt) || VIDEO_SET.has(effectiveExt);
 
   const destDir = isMedia ? null : new Directory(VK_CLOUD_DIR);
   if (destDir) {
+    // Не-медиа нельзя отдать MediaStore, поэтому запись идёт напрямую.
+    // На Android 11+ без MANAGE_EXTERNAL_STORAGE Directory.create() падает
+    // с EACCES — проверяем доступ до скачивания, чтобы показать понятную
+    // ошибку, а не сырое исключение файловой системы.
+    if (!(await canWriteToVkCloudDir())) {
+      throw new Error(
+        Platform.OS === "android" && Number(Platform.Version) >= 30
+          ? "Нет доступа к папке Pictures/vkCloud. Выдайте разрешение «Доступ ко всем файлам» в настройках Android и повторите скачивание."
+          : "Нет доступа к памяти устройства. Разрешите запись в настройках приложения и повторите скачивание.",
+      );
+    }
     destDir.create({ intermediates: true, idempotent: true });
     const taken = await getCloudDownloadByName(fileName);
     const nameBusy =
@@ -545,13 +723,21 @@ export async function downloadDocToVkCloud(
       // Именно копирование, а не move: tmpDir лежит во внутреннем кэше, а
       // VK_CLOUD_DIR — на внешней памяти, перенос между разделами падает
       // с EXDEV (B-18).
+      if (!(await canWriteToVkCloudDir())) {
+        throw new Error(
+          Platform.OS === "android" && Number(Platform.Version) >= 30
+            ? "Нет доступа к папке Pictures/vkCloud. Выдайте разрешение «Доступ ко всем файлам» в настройках Android и повторите скачивание."
+            : "Нет доступа к памяти устройства. Разрешите запись в настройках приложения и повторите скачивание.",
+        );
+      }
       const dir = new Directory(VK_CLOUD_DIR);
       dir.create({ intermediates: true, idempotent: true });
       const destFile = new File(dir, fileName);
       try {
         if (destFile.exists) destFile.delete();
       } catch {}
-      tmpFile.copy(destFile);
+      // copy() асинхронный: без await проверка ниже видит ещё не созданный файл.
+      await tmpFile.copy(destFile);
 
       let copiedExists = false;
       try {
@@ -563,14 +749,29 @@ export async function downloadDocToVkCloud(
       if (!copiedExists || !destFile.exists) {
         throw new Error("Не удалось сохранить файл в Pictures/vkCloud");
       }
-      saved = { assetId: null, localUri: toFileUri(destFile.uri), fileName };
+      saved = {
+        assetId: null,
+        localUri: normalizeLocalUri(destFile.uri),
+        fileName,
+      };
+    }
+
+    // Пустой local_uri сделал бы запись «скачано» призраком: файл на месте,
+    // но приложение считает копию потерянной. Лучше явная ошибка.
+    if (!saved.localUri) {
+      throw new Error("Не удалось определить локальный путь сохранённого файла");
+    }
+    // Имя из MediaStore тоже обязано иметь расширение — иначе следующее
+    // скачивание снова упадёт на createAssetAsync.
+    if (!extFromName(saved.fileName) && extFromName(fileName)) {
+      saved.fileName = fileName;
     }
 
     if (docKey) {
       try {
         await saveCloudDownload({
           doc_key: docKey,
-          local_uri: saved.localUri,
+          local_uri: normalizeLocalUri(saved.localUri),
           asset_id: saved.assetId,
           file_name: saved.fileName,
           downloaded_at: Math.floor(Date.now() / 1000),
@@ -778,8 +979,10 @@ function parentFolderName(uri: string): string {
 async function canReadMediaLibrary(): Promise<boolean> {
   try {
     // Новых разрешений здесь не запрашиваем: это удаление, а не первый запуск.
-    const perm = await MediaLibrary.getPermissionsAsync();
-    return !!perm.granted;
+    // Без granularPermissions на Android 13+ проверка учитывала бы ещё и
+    // READ_MEDIA_AUDIO, которое приложению не нужно.
+    const perm = await MediaLibrary.getPermissionsAsync(false, MEDIA_GRANULAR);
+    return !!perm.granted || perm.accessPrivileges === "limited";
   } catch {
     return false;
   }
@@ -787,7 +990,7 @@ async function canReadMediaLibrary(): Promise<boolean> {
 
 /**
  * Ищет ассеты по точному URI внутри альбома с именем родительской папки.
- * Сопоставление строго по `toFileUri(asset.uri) === toFileUri(uri)`, без имён
+ * Сопоставление по каноническому ключу (декодированный путь), без имён
  * файлов: одноимённых файлов в альбоме может быть много (B-16).
  */
 async function findAssetIdsInAlbum(
@@ -821,7 +1024,10 @@ async function findAssetIdsInAlbum(
     }
 
     for (const asset of info.assets ?? []) {
-      const key = toFileUri(asset.uri);
+      // MediaStore отдаёт некодированный путь, а Directory.list() — %-кодиро-
+      // ванный. Сравниваем канонические ключи, иначе файлы с пробелами и
+      // кириллицей не находятся и остаются битые миниатюры (B-16).
+      const key = localUriKey(asset.uri);
       if (wanted.has(key) && !found.has(key) && asset.id) {
         found.set(key, asset.id);
       }
@@ -844,6 +1050,19 @@ function localFileExists(uri: string): boolean {
 }
 
 /**
+ * Ждёт появления файла после операции MediaStore (Android 7–9 индексирует
+ * новый файл с задержкой). Не бросает исключений и не блокирует JS-поток.
+ */
+async function waitForLocalFile(uri: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (localFileExists(uri)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+  return localFileExists(uri);
+}
+
+/**
  * Удаляет локальные медиа, которые лежат ВНЕ Pictures/vkCloud (B-16).
  * Просто `File.delete()` оставляет битые thumbnail в системной галерее,
  * поэтому сначала пытаемся удалить ассеты через MediaLibrary — одним пакетным
@@ -854,36 +1073,39 @@ function localFileExists(uri: string): boolean {
 export async function deleteLocalMediaFiles(
   uris: string[],
 ): Promise<{ deleted: number; failed: number }> {
-  const unique = Array.from(
-    new Set(
-      (uris ?? [])
-        .filter((uri): uri is string => typeof uri === "string" && !!uri.trim())
-        .map((uri) => toFileUri(uri.trim())),
-    ),
-  );
-  if (!unique.length) return { deleted: 0, failed: 0 };
+  // Канонический ключ → исходный URI. Один файл может прийти в разных
+  // кодировках (file:// с %20 и обычный путь), удалять его нужно один раз.
+  const rawByKey = new Map<string, string>();
+  for (const uri of uris ?? []) {
+    if (typeof uri !== "string" || !uri.trim()) continue;
+    const raw = toFileUri(uri.trim());
+    const key = localUriKey(raw);
+    if (key && !rawByKey.has(key)) rawByKey.set(key, raw);
+  }
+  const uniqueKeys = Array.from(rawByKey.keys());
+  if (!uniqueKeys.length) return { deleted: 0, failed: 0 };
 
   // 1. Группируем URI по имени родительской папки = имени альбома.
   const byFolder = new Map<string, Set<string>>();
-  for (const uri of unique) {
-    const folder = parentFolderName(uri);
+  for (const key of uniqueKeys) {
+    const folder = parentFolderName(key);
     if (!folder) continue;
     const bucket = byFolder.get(folder) ?? new Set<string>();
-    bucket.add(uri);
+    bucket.add(key);
     byFolder.set(folder, bucket);
   }
 
   // 2. Ищем ассеты в MediaLibrary (только при наличии прав).
-  const assetIdByUri = new Map<string, string>();
+  const assetIdByKey = new Map<string, string>();
   if (byFolder.size && (await canReadMediaLibrary())) {
     for (const [folder, wanted] of byFolder) {
       const found = await findAssetIdsInAlbum(folder, wanted);
-      for (const [uri, assetId] of found) assetIdByUri.set(uri, assetId);
+      for (const [key, assetId] of found) assetIdByKey.set(key, assetId);
     }
   }
 
   // 3. Все найденные ассеты удаляем одним пакетным вызовом.
-  const assetIds = Array.from(new Set(assetIdByUri.values()));
+  const assetIds = Array.from(new Set(assetIdByKey.values()));
   if (assetIds.length) {
     try {
       const removedAll = await MediaLibrary.deleteAssetsAsync(assetIds);
@@ -899,8 +1121,9 @@ export async function deleteLocalMediaFiles(
   }
 
   // 4. Остальные файлы (не-медиа, не найдены в альбоме, нет прав) — напрямую.
-  const rest = unique.filter((uri) => !assetIdByUri.has(uri));
-  await runPool(rest, 8, async (uri) => {
+  const rest = uniqueKeys.filter((key) => !assetIdByKey.has(key));
+  await runPool(rest, 8, async (key) => {
+    const uri = rawByKey.get(key) ?? key;
     try {
       const file = new File(uri);
       if (file.exists) file.delete();
@@ -914,8 +1137,8 @@ export async function deleteLocalMediaFiles(
   // 5. Честный результат — только по фактическому отсутствию файла на диске.
   let deleted = 0;
   let failed = 0;
-  await runPool(unique, 8, async (uri) => {
-    if (localFileExists(uri)) failed++;
+  await runPool(uniqueKeys, 8, async (key) => {
+    if (localFileExists(rawByKey.get(key) ?? key)) failed++;
     else deleted++;
   });
 
