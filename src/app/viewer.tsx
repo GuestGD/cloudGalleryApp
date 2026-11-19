@@ -391,6 +391,28 @@ export default function ViewerScreen() {
     setIsZoomed(zoomed);
   }, []);
 
+  // Прямой объект options (не функция): иначе Expo Router ругается на
+  // «Stack.Screen: Function-form options are not supported».
+  // headerRight вынесен в useCallback, чтобы не перерендерить заголовок
+  // при каждом рендере; сам заголовок пересчитывается при каждом рендере,
+  // поэтому корректно обновляется при свайпе слайдов (activeIndex/current).
+  const headerRight = useCallback(
+    () => (
+      <Pressable
+        style={styles.infoBtn}
+        onPress={() => setShowInfo(true)}
+        hitSlop={8}
+      >
+        <Ionicons
+          name="information-circle-outline"
+          size={24}
+          color="#f0f4f8"
+        />
+      </Pressable>
+    ),
+    [],
+  );
+
   const handleDownload = async () => {
     if (!current || isDownloaded || downloading) return;
     setDownloading(true);
@@ -585,22 +607,10 @@ export default function ViewerScreen() {
   return (
     <View style={styles.root}>
       <Stack.Screen
-        options={() => ({
+        options={{
           title: `${activeIndex + 1} / ${items.length} · ${current.title}`,
-          headerRight: () => (
-            <Pressable
-              style={styles.infoBtn}
-              onPress={() => setShowInfo(true)}
-              hitSlop={8}
-            >
-              <Ionicons
-                name="information-circle-outline"
-                size={24}
-                color="#f0f4f8"
-              />
-            </Pressable>
-          ),
-        })}
+          headerRight,
+        }}
       />
 
       <FlatList

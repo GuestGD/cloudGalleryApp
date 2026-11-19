@@ -153,6 +153,18 @@ const albumMutex = createMutex();
 // Сериализует отправку документов в чат ВК: без гонок и с паузой между сообщениями.
 const chatMutex = createMutex();
 
+/**
+ * Флаг на время сессии: после первой ошибки MediaLibrary с альбомом
+ * (например, «Media library is corrupted» на MIUI) не пытаемся снова создать
+ * ассет с альбомом — переходим на рабочий путь без альбома.
+ */
+let preferCreateAssetWithoutAlbum = false;
+
+function isCorruptedMediaLibraryError(error: unknown): boolean {
+  const message = String((error as any)?.message ?? error ?? "");
+  return /corrupted/i.test(message);
+}
+
 function getExt(name: string): string {
   const idx = name.lastIndexOf(".");
   return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
@@ -450,15 +462,18 @@ async function moveFileToDir(
       // должны прерывать перенос: пробуем создать ассет без альбома.
       try {
         const album = await MediaLibrary.getAlbumAsync(albumName);
-        if (album) {
+        if (album && !preferCreateAssetWithoutAlbum) {
           holder.asset = await MediaLibrary.createAssetAsync(
             srcFile.uri,
             album,
           );
           if (holder.asset) return;
         }
-      } catch {
+      } catch (error) {
         holder.asset = null;
+        if (isCorruptedMediaLibraryError(error)) {
+          preferCreateAssetWithoutAlbum = true;
+        }
       }
 
       try {

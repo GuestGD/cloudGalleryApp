@@ -39,6 +39,23 @@ const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
 // на каждый файл (B-03); мьютекс нужен лишь чтобы не создать два альбома.
 const albumMutex = createMutex();
 
+/**
+ * Флаги на время сессии: после первой ошибки соответствующей операции с
+ * медиатекой (например, «Media library is corrupted» на MIUI) не повторяем
+ * падающие вызовы на каждом файле при пакетном скачивании.
+ *
+ * createAssetAsync(src, album) и createAlbumAsync отслеживаются отдельно:
+ * сбой createAssetAsync(src, album) НЕ должен пропускать createAlbumAsync —
+ * проблема может быть только в добавлении ассета в существующий альбом.
+ */
+let createAssetWithAlbumFailed = false;
+let createAlbumFailed = false;
+
+function isCorruptedMediaLibraryError(error: unknown): boolean {
+  const message = String((error as any)?.message ?? error ?? "");
+  return /corrupted/i.test(message);
+}
+
 const PHOTO_SET = new Set([
   "jpg",
   "jpeg",
@@ -97,6 +114,12 @@ function localCopyExists(row: CloudDownloadRow): boolean {
     // iOS ph:// — проверяем хотя бы наличие asset id.
     return !!row.asset_id;
   }
+  // На Android запись считается скачанной в Pictures/vkCloud только если
+  // файл действительно лежит внутри этой папки. Старая/битая запись с
+  // local_uri вида file:///storage/emulated/0/Pictures/<fileName> (вне
+  // vkCloud) не считается скачанной — иначе пользователь увидит ложную
+  // зелёную иконку «Скачано в Pictures/vkCloud».
+  if (!isInsideVkCloud(uri)) return false;
   try {
     return new File(uri).exists;
   } catch {
@@ -163,6 +186,11 @@ async function localCopyStatusAsync(
   if (!uri.startsWith(FILE_SCHEME)) {
     return row.asset_id ? "present" : "missing";
   }
+  // Локальная копия считается лежащей в vkCloud только если путь внутри
+  // Pictures/vkCloud. Запись с local_uri вне папки — устаревшая/битая:
+  // считаем отсутствующей, чтобы файл можно было скачать заново в правильную
+  // папку (и не показывать ложную зелёную иконку).
+  if (!isInsideVkCloud(uri)) return "missing";
   try {
     const info = await LegacyFS.getInfoAsync(uri);
     return info.exists ? "present" : "missing";
@@ -417,7 +445,15 @@ async function findAlbumAsset(
   }
 }
 
-/** Пытается сохранить медиа через MediaLibrary; null — если не получилось. */
+/**
+ * Пытается сохранить медиа через MediaLibrary так, чтобы итоговый файл
+ * гарантированно лежал внутри Pictures/vkCloud. Возвращает null, если
+ * гарантировать это не удалось — вызывающий код должен fallback-ироваться
+ * на прямую запись (copyToVkCloud) или выбросить ошибку.
+ *
+ * Никогда не возвращаем ассет, созданный без альбома: такой файл попадает
+ * в корень Pictures/ (или DCIM) мимо папки vkCloud.
+ */
 async function trySaveToAlbum(
   srcUri: string,
   safeName: string,
@@ -432,56 +468,68 @@ async function trySaveToAlbum(
     album = null;
   }
 
-  if (album) {
+  const acceptAsset = async (
+    asset: MediaLibrary.Asset,
+  ): Promise<{ assetId: string | null; localUri: string; fileName: string } | null> => {
+    const localUri = normalizeLocalUri(asset.uri);
+    // Android (file://): файл обязан лежать внутри Pictures/vkCloud.
+    // iOS (ph://) и прочие не-file URI медиатека размещает сама — принимаем
+    // без проверки папки, чтобы не сломать iOS.
+    const inVkCloud = !localUri.startsWith(FILE_SCHEME) || isInsideVkCloud(localUri);
+    if (inVkCloud) {
+      return savedFromAsset(asset, safeName);
+    }
+    // Файл сохранился не в Pictures/vkCloud — не принимаем такой результат
+    // и удаляем лишний ассет, чтобы не оставить копию мимо папки.
+    if (asset.id) {
+      try {
+        await MediaLibrary.deleteAssetsAsync([asset.id]);
+      } catch {}
+    }
+    return null;
+  };
+
+  // 1. Создать ассет прямо в существующем альбоме vkCloud.
+  if (album && !createAssetWithAlbumFailed) {
     try {
       const asset = await MediaLibrary.createAssetAsync(srcUri, album);
-      if (asset?.uri) return savedFromAsset(asset, safeName);
+      if (asset?.uri) {
+        const accepted = await acceptAsset(asset);
+        if (accepted) return accepted;
+      }
     } catch (error) {
-      // Android 13–15: при частичном доступе запись в существующий альбом
-      // может быть запрещена — ниже пробуем создать ассет без альбома.
       if (__DEV__) {
         console.warn("createAssetAsync(album) failed:", error);
       }
+      if (isCorruptedMediaLibraryError(error)) {
+        createAssetWithAlbumFailed = true;
+      }
     }
   }
 
-  let albumCreated = false;
-  try {
-    // Альбом создаётся сразу с файлом внутри — без отдельного перемещения.
-    const created = await MediaLibrary.createAlbumAsync(
-      ALBUM_NAME,
-      undefined,
-      false,
-      srcUri,
-    );
-    albumCreated = true;
-    const asset = await findAlbumAsset(created, safeName);
-    if (asset?.uri) return savedFromAsset(asset, safeName);
-  } catch (error) {
-    if (__DEV__) {
-      console.warn("createAlbumAsync failed:", error);
-    }
-  }
-
-  // Если альбом уже создан, файл лежит в Pictures/vkCloud — повторный
-  // createAssetAsync сделал бы дубликат. Его отсутствие в getAssetsAsync
-  // на Android 7–9 означает лишь задержку индексации MediaStore.
-  if (!albumCreated) {
+  // 2. Создать альбом с файлом внутри. Не пропускаем, если проблема была
+  //    только в createAssetAsync(srcUri, album); пропускаем только когда
+  //    сам createAlbumAsync уже падал с «corrupted».
+  if (!createAlbumFailed) {
     try {
-      // Последняя попытка: ассет в общий альбом, затем — в vkCloud.
-      const asset = await MediaLibrary.createAssetAsync(srcUri);
+      // Альбом создаётся сразу с файлом внутри — без отдельного перемещения.
+      const created = await MediaLibrary.createAlbumAsync(
+        ALBUM_NAME,
+        undefined,
+        false,
+        srcUri,
+      );
+      const asset = await findAlbumAsset(created, safeName);
       if (asset?.uri) {
-        try {
-          const target = await MediaLibrary.getAlbumAsync(ALBUM_NAME);
-          if (target) {
-            await MediaLibrary.addAssetsToAlbumAsync([asset], target, false);
-          }
-        } catch {}
-        return savedFromAsset(asset, safeName);
+        const accepted = await acceptAsset(asset);
+        if (accepted) return accepted;
       }
     } catch (error) {
       if (__DEV__) {
-        console.warn("createAssetAsync(default) failed:", error);
+        console.warn("createAlbumAsync failed:", error);
+      }
+      if (isCorruptedMediaLibraryError(error)) {
+        createAlbumFailed = true;
       }
     }
   }
@@ -490,15 +538,17 @@ async function trySaveToAlbum(
 }
 
 /**
- * Кладёт медиа в альбом vkCloud без перемещения между альбомами (B-03).
+ * Кладёт медиа в Pictures/vkCloud без перемещения между альбомами (B-03).
  * На Android 11+ move/addAssetsToAlbum требует подтверждения пользователя
  * на КАЖДЫЙ файл, поэтому используем createAssetAsync(src, album) и
  * createAlbumAsync(name, undefined, false, srcUri).
  *
- * Если MediaStore не принял файл (HEIC/HEIF, MKV/AVI на старых Android,
- * ограниченный доступ или Android 7–9 без мгновенной индексации) — файл
- * копируется прямо в Pictures/vkCloud. Пустой local_uri не возвращаем:
- * иначе запись «скачано» станет призраком.
+ * Гарантирует, что итоговый localUri лежит внутри VK_CLOUD_PATH:
+ * createAssetAsync(srcUri) без альбома больше не используется как успешный
+ * результат — такой файл попал бы в корень Pictures/ мимо папки vkCloud.
+ * Если медиатека не смогла разместить файл в Pictures/vkCloud, fallback —
+ * прямая запись copyToVkCloud; если и она недоступна — выбрасываем ошибку,
+ * не сохраняя путь вне папки.
  */
 async function saveMediaToAlbum(
   srcUri: string,
