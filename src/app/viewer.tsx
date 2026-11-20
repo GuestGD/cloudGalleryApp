@@ -1,5 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import { useEventListener } from "expo";
+import { Directory, File, Paths } from "expo-file-system";
+import * as LegacyFS from "expo-file-system/legacy";
 import { Image } from "expo-image";
 import { Stack, useRouter } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
@@ -14,6 +16,7 @@ import {
   Text,
   useWindowDimensions,
   View,
+  ViewInstance,
 } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -27,6 +30,7 @@ import { scheduleOnRN } from "react-native-worklets";
 import {
   countCloudDocsByMsgId,
   getCloudDocKeysByMsgId,
+  getCloudDownload,
   loadSettings,
   removeCloudDocByDocKey,
   removeLocalCloudLink,
@@ -41,8 +45,8 @@ import {
   isDocDownloaded,
   VK_CLOUD_DIR,
 } from "../lib/downloads";
-import { extFromName } from "../lib/downloadName";
-import { normalizeLocalUri } from "../lib/localUri";
+import { extFromName, getSafeDownloadName } from "../lib/downloadName";
+import { normalizeLocalUri, toFileUri } from "../lib/localUri";
 import {
   clearViewerSession,
   getViewerSession,
@@ -63,6 +67,128 @@ const PHOTO_EXTS = new Set([
   "gif",
 ]);
 const MEDIA_EXTS = new Set([...PHOTO_EXTS, ...VIDEO_EXTS]);
+
+/** Временная папка для файлов, подготовленных к отправке во внешние приложения. */
+function getShareTmpDir(): Directory {
+  return new Directory(Paths.cache, "share_tmp");
+}
+
+/** Реально ли файл лежит на диске по file:// URI. */
+async function fileExistsAsync(uri: string): Promise<boolean> {
+  try {
+    const info = await LegacyFS.getInfoAsync(toFileUri(uri));
+    return info.exists ? true : false;
+  } catch {
+    return false;
+  }
+}
+
+/** Код HTTP-ошибки из исключения скачивания (как в lib/downloads.ts). */
+function extractHttpStatus(err: unknown): number {
+  const message = String((err as any)?.message ?? err ?? "");
+  const match = message.match(/HTTP\s+(\d{3})/i);
+  return match ? Number(match[1]) : 0;
+}
+
+function ensureShareTmpDir(): void {
+  const dir = getShareTmpDir();
+  if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+}
+
+/**
+ * Очистка старых временных файлов отправки. Не удаляем файл сразу после
+ * Sharing.shareAsync: внешние приложения (Bluetooth и др.) читают
+ * content:// URI асинхронно после возврата управления. Поэтому чистим
+ * share_tmp перед подготовкой следующей отправки (и файлы старше 1 часа).
+ */
+async function cleanupShareTmp(maxAgeMs = 60 * 60 * 1000): Promise<void> {
+  try {
+    const dir = getShareTmpDir();
+    if (!dir.exists) return;
+    const cutoff = Date.now() - maxAgeMs;
+    for (const entry of dir.list()) {
+      if (!(entry instanceof File)) continue;
+      let stale = false;
+      try {
+        const info = await LegacyFS.getInfoAsync(entry.uri);
+        if (info.exists) {
+          const raw = Number(info.modificationTime ?? 0);
+          const mtime = raw > 1e12 ? raw : raw * 1000;
+          stale = mtime > 0 && mtime < cutoff;
+        } else {
+          // Файла уже нет — временный мусор, удаляем.
+          stale = true;
+        }
+      } catch {
+        // Временная папка приложения — неразобранное тоже удаляем.
+        stale = true;
+      }
+      if (stale) {
+        try {
+          entry.delete();
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Копирует файл во временную папку кэша под безопасным именем с расширением.
+ * Гарантирует доступ FileProvider на Android для путей на внешней памяти и
+ * имён с # / %.
+ */
+async function copyToShareTmp(
+  srcUri: string,
+  safeName: string,
+): Promise<string> {
+  ensureShareTmpDir();
+  const dir = getShareTmpDir();
+  const dest = new File(dir, safeName);
+  try {
+    if (dest.exists) dest.delete();
+  } catch {}
+  await new File(srcUri).copy(dest);
+  if (!dest.exists) {
+    throw new Error(
+      "Не удалось подготовить временную копию файла для отправки.",
+    );
+  }
+  return normalizeLocalUri(dest.uri);
+}
+
+/** MIME-тип (+ UTI для iOS) по расширению файла. */
+function mimeTypeFor(ext: string): { mimeType: string; uti?: string } {
+  const e = (ext || "").toLowerCase().replace(/^\./, "");
+  switch (e) {
+    case "jpg":
+    case "jpeg":
+      return { mimeType: "image/jpeg", uti: "public.jpeg" };
+    case "png":
+      return { mimeType: "image/png", uti: "public.png" };
+    case "webp":
+      return { mimeType: "image/webp" };
+    case "gif":
+      return { mimeType: "image/gif", uti: "com.compuserve.gif" };
+    case "heic":
+      return { mimeType: "image/heic", uti: "public.heic" };
+    case "heif":
+      return { mimeType: "image/heif", uti: "public.heif" };
+    case "mp4":
+      return { mimeType: "video/mp4", uti: "public.mpeg-4" };
+    case "mov":
+      return { mimeType: "video/quicktime", uti: "com.apple.quicktime-movie" };
+    case "mkv":
+      return { mimeType: "video/x-matroska", uti: "public.video" };
+    case "webm":
+      return { mimeType: "video/webm", uti: "public.video" };
+    case "avi":
+      return { mimeType: "video/x-msvideo", uti: "public.avi" };
+    case "3gp":
+      return { mimeType: "video/3gpp", uti: "public.3gpp" };
+    default:
+      return { mimeType: "application/octet-stream" };
+  }
+}
 
 function ZoomableImage({
   uri,
@@ -300,9 +426,16 @@ export default function ViewerScreen() {
     width: number;
     height: number;
   } | null>(null);
+  const [shareMenu, setShareMenu] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [menuAnchor, setMenuAnchor] = useState<{ top: number; right: number } | null>(null);
+  // Снимок элемента на момент открытия меню — пункты меню работают с ним, а не
+  // с текущим слайдом (пользователь мог листать, пока меню открыто).
+  const menuItemRef = useRef<ViewerItem | null>(null);
+  const moreBtnRef = useRef<ViewInstance | null>(null);
 
   const current = items[activeIndex];
-  const showTopBar = Boolean(current && !current.isLocal && !!current.msgId);
+  const showTopBar = Boolean(current && (current.isLocal || !!current.msgId));
   const itemsRef = useRef(items);
   // Одна попытка обновления на документ: битый файл не должен вызывать
   // бесконечный цикл «ошибка → refresh → та же ошибка».
@@ -605,6 +738,186 @@ export default function ViewerScreen() {
     ]);
   };
 
+  const closeShareMenu = useCallback(() => {
+    setShareMenu(false);
+    setMenuAnchor(null);
+  }, []);
+
+  const openShareMenu = useCallback(() => {
+    if (!current) return;
+    menuItemRef.current = current;
+    const btn = moreBtnRef.current;
+    if (btn) {
+      // Координаты кнопки в окне — меню позиционируем относительно всего
+      // модального оверлея (на весь экран), а не относительно контейнера.
+      btn.measureInWindow((x, y, w, h) => {
+        let top = y + h + 6;
+        // Убедимся, что меню целиком помещается на экране.
+        const maxTop = Math.max(0, height - 50);
+        if (top > maxTop) top = maxTop;
+        if (top < 0) top = 0;
+        setMenuAnchor({ top, right: 12 });
+        setShareMenu(true);
+      });
+      return;
+    }
+    // Fallback: если ref ещё не привязался — прижимаем к правому краю сверху.
+    setMenuAnchor({ top: 12, right: 12 });
+    setShareMenu(true);
+  }, [current, height]);
+
+  /**
+   * Отправка файла через системный диалог (Bluetooth, мессенджеры и др.).
+   * Временный файл не удаляется сразу после shareAsync: внешние приложения
+   * могут читать content:// URI асинхронно уже после возврата управления.
+   * Старые файлы в share_tmp чистятся перед каждой новой отправкой.
+   */
+  const handleSendFile = useCallback(async () => {
+    const item = menuItemRef.current;
+    closeShareMenu();
+    if (!item) return;
+
+    setSharing(true);
+    let localFileUri: string | null = null;
+    try {
+      // expo-sharing загружается лениво: маршрут не должен падать на старых
+      // сборках без нативного модуля ExpoSharing.
+      let Sharing: typeof import("expo-sharing");
+      try {
+        Sharing = await import("expo-sharing");
+      } catch {
+        Alert.alert(
+          "Отправка недоступна",
+          "Нативный модуль ExpoSharing не найден. Пересоберите приложение с пакетом expo-sharing.",
+        );
+        return;
+      }
+
+      const isAvailable = await Sharing.isAvailableAsync();
+      if (!isAvailable) {
+        Alert.alert(
+          "Отправка недоступна",
+          "Системная отправка файлов не поддерживается на этом устройстве.",
+        );
+        return;
+      }
+
+      const safeName = getSafeDownloadName(item.title, item.ext);
+      const rawExt = (item.ext || extFromName(item.title) || "")
+        .replace(/^\./, "")
+        .toLowerCase();
+      const { mimeType, uti } = mimeTypeFor(rawExt);
+
+      // Чистим старые временные файлы перед подготовкой новой отправки.
+      await cleanupShareTmp();
+
+      if (item.isLocal) {
+        // Локальный файл: копируем во временную папку кэша под безопасным
+        // именем — FileProvider на Android надёжно отдаёт такой файл даже для
+        // путей на внешней памяти и имён с # / %.
+        if (item.url.startsWith("file://")) {
+          localFileUri = await copyToShareTmp(item.url, safeName);
+        } else {
+          // content:// и др. валидные URI отдаём как есть.
+          localFileUri = item.url;
+        }
+      } else {
+        // Облачный файл: отдаём уже скачанную копию — без лишнего трафика.
+        let localUri: string | null = null;
+        if (item.docKey) {
+          const row = await getCloudDownload(item.docKey);
+          if (
+            row?.local_uri &&
+            row.local_uri.startsWith("file://") &&
+            (await fileExistsAsync(row.local_uri))
+          ) {
+            // Скачанная копия облака: копируем во временную папку под
+            // безопасным именем, чтобы FileProvider гарантированно отдавал
+            // файл, в т.ч. из Pictures/vkCloud и с именами на # / %.
+            localUri = await copyToShareTmp(toFileUri(row.local_uri), safeName);
+          }
+        }
+        if (!localUri) {
+          if (!item.docKey || !item.msgId) {
+            throw new Error(
+              "Не удалось подготовить файл облака для отправки.",
+            );
+          }
+          const s = await loadSettings();
+          let url = item.url;
+          let triedRefresh = false;
+          ensureShareTmpDir();
+          const tmpDir = getShareTmpDir();
+          const tmpFile = new File(tmpDir, safeName);
+          try {
+            if (tmpFile.exists) tmpFile.delete();
+          } catch {}
+          for (;;) {
+            try {
+              const res = await LegacyFS.downloadAsync(url, tmpFile.uri);
+              if (
+                !res ||
+                (res.status != null && (res.status < 200 || res.status >= 300))
+              ) {
+                throw new Error(`HTTP ${res?.status ?? "unknown"}`);
+              }
+              break;
+            } catch (err: any) {
+              const status = extractHttpStatus(err);
+              if (
+                !triedRefresh &&
+                (status === 403 || status === 404) &&
+                s.vkToken &&
+                s.peerId
+              ) {
+                // Механизм обновления протухшей ссылки, как в downloadCloudDoc.
+                triedRefresh = true;
+                const fresh = await refreshDocUrl(
+                  s.vkToken,
+                  Number(s.peerId),
+                  item.msgId,
+                  item.docKey,
+                );
+                if (fresh && fresh !== url) {
+                  await updateCloudDocUrls([
+                    { docKey: item.docKey, url: fresh },
+                  ]);
+                  url = fresh;
+                  continue;
+                }
+              }
+              throw err;
+            }
+          }
+          if (!(await fileExistsAsync(tmpFile.uri))) {
+            throw new Error("Файл не был скачан.");
+          }
+          localUri = normalizeLocalUri(tmpFile.uri);
+        }
+        localFileUri = localUri;
+      }
+
+      if (!localFileUri) {
+        throw new Error("Не удалось подготовить файл для отправки.");
+      }
+
+      await Sharing.shareAsync(localFileUri, {
+        mimeType,
+        ...(uti ? { UTI: uti } : {}),
+        dialogTitle: item.title,
+      });
+      // Не удаляем файл здесь: Bluetooth и др. читают content:// URI
+      // асинхронно после возврата управления из shareAsync.
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (/cancel/i.test(msg)) return; // пользователь закрыл меню без выбора
+      Alert.alert("Ошибка отправки", msg);
+    } finally {
+      setSharing(false);
+      menuItemRef.current = null;
+    }
+  }, [closeShareMenu]);
+
   if (!current) {
     return (
       <View style={[styles.root, styles.center]}>
@@ -622,6 +935,21 @@ export default function ViewerScreen() {
     knownCloudDimensions ??
     (mediaInfo && mediaInfo.url === current.url ? mediaInfo : null);
 
+  // Описания пунктов меню «Ещё» — легко расширяется новыми действиями:
+  // добавьте новый объект с id/label/icon/onPress (и при besoin disabled/danger).
+  const shareMenuItems = [
+    {
+      id: "send",
+      label: "Отправить",
+      icon: "share-social",
+      disabled: sharing,
+      danger: false,
+      onPress: handleSendFile,
+    },
+    // Пример нового пункта:
+    // { id: "copy", label: "Скопировать путь", icon: "clipboard-outline", onPress: handleCopyPath },
+  ] as const;
+
   return (
     <View style={styles.root}>
       <Stack.Screen
@@ -633,19 +961,35 @@ export default function ViewerScreen() {
 
       {showTopBar && (
         <View style={styles.topBar}>
+          {current.msgId ? (
+            <Pressable
+              style={[styles.topBarBtn, deletingChat && styles.btnDisabled]}
+              onPress={handleDeleteFromChat}
+              disabled={deletingChat}
+            >
+              {deletingChat ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <>
+                  <Ionicons name="trash-outline" size={16} color="#fff" />
+                  <Text style={styles.topBarBtnText}>Удалить из чата</Text>
+                </>
+              )}
+            </Pressable>
+          ) : null}
           <Pressable
-            style={[styles.topBarBtn, deletingChat && styles.btnDisabled]}
-            onPress={handleDeleteFromChat}
-            disabled={deletingChat}
+            ref={moreBtnRef}
+            style={styles.topBarMoreBtn}
+            onPress={openShareMenu}
+            hitSlop={8}
+            disabled={sharing}
           >
-            {deletingChat ? (
-              <ActivityIndicator size="small" color="#fff" />
+            {sharing ? (
+              <ActivityIndicator size="small" color="#f0f4f8" />
             ) : (
-              <>
-                <Ionicons name="trash-outline" size={16} color="#fff" />
-                <Text style={styles.topBarBtnText}>Удалить из чата</Text>
-              </>
+              <Ionicons name="ellipsis-vertical" size={18} color="#f0f4f8" />
             )}
+            <Text style={styles.topBarBtnText}>Ещё</Text>
           </Pressable>
         </View>
       )}
@@ -852,6 +1196,55 @@ export default function ViewerScreen() {
         </View>
       </Modal>
 
+      <Modal
+        visible={shareMenu}
+        transparent
+        animationType="fade"
+        onRequestClose={closeShareMenu}
+      >
+        <View style={styles.shareModalOverlay}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={closeShareMenu} />
+          {menuAnchor && (
+            <View
+              style={[
+                styles.shareMenu,
+                { top: menuAnchor.top, right: menuAnchor.right },
+              ]}
+            >
+              {shareMenuItems.map((item) => (
+                <Pressable
+                  key={item.id}
+                  style={[
+                    styles.shareMenuRow,
+                    item.disabled && styles.shareMenuRowDisabled,
+                  ]}
+                  onPress={() => {
+                    closeShareMenu();
+                    void item.onPress();
+                  }}
+                  disabled={item.disabled}
+                >
+                  <Ionicons
+                    name={item.icon}
+                    size={18}
+                    color={item.disabled ? "#8b97a8" : "#f0f4f8"}
+                  />
+                  <Text
+                    style={[
+                      styles.shareMenuLabel,
+                      item.disabled && { color: "#8b97a8" },
+                      item.danger && { color: "#ff7878" },
+                    ]}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          )}
+        </View>
+      </Modal>
+
     </View>
   );
 }
@@ -878,9 +1271,21 @@ const styles = StyleSheet.create({
     borderBottomColor: "#232a36",
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "space-between",
     gap: 8,
     paddingHorizontal: 12,
     paddingVertical: 8,
+  },
+  topBarMoreBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    marginLeft: "auto",
+    backgroundColor: "#1e2633",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
   },
   topBarBtn: {
     flexDirection: "row",
@@ -893,6 +1298,40 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   topBarBtnText: { color: "#fff", fontWeight: "600", fontSize: 13 },
+  // Всплывающее меню «Ещё» — позиционируется абсолютно под правым краем topBar.
+  shareModalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0, 0, 0, 0.45)",
+  },
+  shareMenu: {
+    position: "absolute",
+    backgroundColor: "#161c26",
+    borderWidth: 1,
+    borderColor: "#232a36",
+    borderRadius: 10,
+    minWidth: 140,
+    maxWidth: 280,
+    elevation: 8,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.35,
+    shadowRadius: 8,
+  },
+  shareMenuRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: "#1f2a39",
+  },
+  shareMenuRowDisabled: { opacity: 0.5 },
+  shareMenuLabel: {
+    color: "#f0f4f8",
+    fontSize: 14,
+    marginLeft: 10,
+    flexShrink: 1,
+  },
   meta: { color: "#d5dde6", fontSize: 13 },
   savedRow: {
     flexDirection: "row",

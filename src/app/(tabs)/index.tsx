@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import { FlashList } from "@shopify/flash-list";
+import { FlashList, FlashListRef } from "@shopify/flash-list";
 import Constants from "expo-constants";
 import { Directory, File } from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
@@ -13,6 +13,8 @@ import {
   Alert,
   BackHandler,
   Linking,
+  NativeSyntheticEvent,
+  NativeScrollEvent,
   PermissionsAndroid,
   Platform,
   Pressable,
@@ -22,6 +24,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import ScrollToTopButton from "../../components/ScrollToTopButton";
 import { createMutex, runPool } from "../../lib/concurrency";
 import {
   getCloudDocNameIndex,
@@ -546,6 +549,9 @@ export default function DeviceTabScreen() {
   const scanIdRef = useRef(0);
   // Защита от обновлений состояния после размонтирования экрана (B-27).
   const mountedRef = useRef(true);
+  // Реф FlashList для мгновенной прокрутки в начало по кнопке «Наверх».
+  const listRef = useRef<FlashListRef<MediaEntry>>(null);
+  const [showScrollTop, setShowScrollTop] = useState(false);
 
   const [currentPath, setCurrentPath] = useState(ROOT_PATH);
   const [dirs, setDirs] = useState<DirEntry[]>([]);
@@ -856,6 +862,7 @@ export default function DeviceTabScreen() {
     currentPathRef.current = path;
     setSelectMode(false);
     setSelected(new Set());
+    setShowScrollTop(false);
     setDirs([]);
     setMedia([]);
     setCurrentPath(path);
@@ -997,6 +1004,21 @@ export default function DeviceTabScreen() {
       p === "size" ? "newest" : p === "newest" ? "name" : "size",
     );
   };
+
+  // Показываем кнопку «Наверх» только после скролла ниже 300 пкс, и только
+  // при смене флага — иначе на каждый тик onScroll будет ререндер списка.
+  const handleListScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const next = e.nativeEvent.contentOffset.y > 300;
+      if (showScrollTop !== next) setShowScrollTop(next);
+    },
+    [showScrollTop],
+  );
+
+  const scrollToTop = useCallback(() => {
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    setShowScrollTop(false);
+  }, []);
 
   const toggleItem = useCallback((uri: string) => {
     setSelected((prev) => {
@@ -1638,24 +1660,33 @@ export default function DeviceTabScreen() {
         </View>
       ) : null}
 
-      <FlashList
-        data={sortedMedia}
-        numColumns={3}
-        contentContainerStyle={
-          selectMode && selected.size > 0
-            ? styles.listContentSelecting
-            : styles.listContent
-        }
-        keyExtractor={(item) => item.uri}
-        extraData={listExtraData}
-        ListHeaderComponent={listHeader}
-        renderItem={renderMediaItem}
-        ListEmptyComponent={
-          !loadingFolder && dirs.length === 0 ? (
-            <Text style={styles.empty}>В этой папке нет фото и видео.</Text>
-          ) : null
-        }
-      />
+      <View style={styles.listWrap}>
+        <FlashList
+          ref={listRef}
+          data={sortedMedia}
+          numColumns={3}
+          contentContainerStyle={
+            selectMode && selected.size > 0
+              ? styles.listContentSelecting
+              : styles.listContent
+          }
+          keyExtractor={(item) => item.uri}
+          extraData={listExtraData}
+          ListHeaderComponent={listHeader}
+          renderItem={renderMediaItem}
+          onScroll={handleListScroll}
+          scrollEventThrottle={100}
+          ListEmptyComponent={
+            !loadingFolder && dirs.length === 0 ? (
+              <Text style={styles.empty}>В этой папке нет фото и видео.</Text>
+            ) : null
+          }
+        />
+        <ScrollToTopButton
+          visible={showScrollTop}
+          onPress={scrollToTop}
+        />
+      </View>
 
       {selectMode && selected.size > 0 ? (
         <View style={styles.bottomBar}>
@@ -1704,6 +1735,9 @@ export default function DeviceTabScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#0e1116" },
+  // Контейнер списка с относительным позиционированием — кнопка «Наверх»
+  // лежит поверх плиток в левом верхнем углу контейнера.
+  listWrap: { flex: 1, position: "relative" },
   shortcutsBar: { maxHeight: 44 },
   shortcutsContent: { paddingHorizontal: 8, gap: 6, alignItems: "center" },
   chip: {

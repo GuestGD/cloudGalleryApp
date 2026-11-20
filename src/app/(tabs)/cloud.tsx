@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import { FlashList } from "@shopify/flash-list";
+import { FlashList, FlashListRef } from "@shopify/flash-list";
 import { Image } from "expo-image";
 import { useFocusEffect, useRouter } from "expo-router";
 import React, {
@@ -13,6 +13,8 @@ import {
   ActivityIndicator,
   Alert,
   BackHandler,
+  NativeSyntheticEvent,
+  NativeScrollEvent,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -21,6 +23,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import ScrollToTopButton from "../../components/ScrollToTopButton";
 import {
   CloudDoc,
   getCloudDownloads,
@@ -200,6 +203,9 @@ export default function CloudScreen() {
   const [reloadToken, setReloadToken] = useState(0);
   // Отмена полной/инкрементальной синхронизации кнопкой «Стоп» (P-05).
   const syncCancelRef = useRef(false);
+  // Реф FlashList для мгновенной прокрутки в начало по кнопке «Наверх».
+  const listRef = useRef<FlashListRef<CloudDoc>>(null);
+  const [showScrollTop, setShowScrollTop] = useState(false);
 
   const [selectMode, setSelectMode] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
@@ -670,6 +676,21 @@ export default function CloudScreen() {
     );
   };
 
+  // Показываем кнопку «Наверх» только после скролла ниже 300 пкс, и только
+  // при смене флага — иначе на каждый тик onScroll будет ререндер списка.
+  const handleListScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const next = e.nativeEvent.contentOffset.y > 300;
+      if (showScrollTop !== next) setShowScrollTop(next);
+    },
+    [showScrollTop],
+  );
+
+  const scrollToTop = useCallback(() => {
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    setShowScrollTop(false);
+  }, []);
+
   const toggleKey = useCallback((docKey: string) => {
     setSelectedKeys((prev) => {
       const next = new Set(prev);
@@ -1081,19 +1102,28 @@ export default function CloudScreen() {
         </Pressable>
       ) : null}
 
-      <FlashList
-        data={docs}
-        numColumns={3}
-        extraData={listExtraData}
-        keyExtractor={(item) => item.doc_key}
-        renderItem={renderCloudItem}
-        ListEmptyComponent={
-          <Text style={styles.empty}>
-            Пусто. Нажми кнопку обновления справа вверху, чтобы загрузить индекс
-            из чата.
-          </Text>
-        }
-      />
+      <View style={styles.listWrap}>
+        <FlashList
+          ref={listRef}
+          data={docs}
+          numColumns={3}
+          extraData={listExtraData}
+          keyExtractor={(item) => item.doc_key}
+          renderItem={renderCloudItem}
+          onScroll={handleListScroll}
+          scrollEventThrottle={100}
+          ListEmptyComponent={
+            <Text style={styles.empty}>
+              Пусто. Нажми кнопку обновления справа вверху, чтобы загрузить индекс
+              из чата.
+            </Text>
+          }
+        />
+        <ScrollToTopButton
+          visible={showScrollTop}
+          onPress={scrollToTop}
+        />
+      </View>
 
       {selectMode && selectedItems.length > 0 ? (
         <View style={styles.bottomBar}>
@@ -1148,6 +1178,9 @@ export default function CloudScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: "#0e1116" },
+  // Контейнер списка с относительным позиционированием — кнопка «Наверх»
+  // лежит поверх плиток в левом верхнем углу контейнера.
+  listWrap: { flex: 1, position: "relative" },
   topBar: { flexDirection: "row", padding: 8, gap: 6, alignItems: "center" },
   search: {
     flex: 1,
