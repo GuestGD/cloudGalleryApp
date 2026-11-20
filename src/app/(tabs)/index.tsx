@@ -903,6 +903,7 @@ export default function DeviceTabScreen() {
   }, []);
 
   const selectTop10NotInCloud = () => {
+    if (uploading || uploadingRef.current) return;
     const bySize = [...media]
       .filter(
         (m) =>
@@ -985,6 +986,8 @@ export default function DeviceTabScreen() {
 
     try {
       setUploading(true);
+      setSelectMode(false);
+      setSelected(new Set());
 
       // Помечаем все выгружаемые файлы в реестре синхронно — плитки сразу
       // получают индикатор и блокируются от открытия/выделения.
@@ -1222,8 +1225,8 @@ export default function DeviceTabScreen() {
 
   // Стабильные пропсы FlashList v2: мемоизация extraData/строк/заголовка (P-11).
   const listExtraData = useMemo(
-    () => ({ selectMode, selected, cloudMatch, uploadingUris }),
-    [selectMode, selected, cloudMatch, uploadingUris],
+    () => ({ selectMode, selected, cloudMatch, uploadingUris, uploading }),
+    [selectMode, selected, cloudMatch, uploadingUris, uploading],
   );
 
   const listHeader = useMemo(
@@ -1259,11 +1262,12 @@ export default function DeviceTabScreen() {
           style={{ width: itemSize, height: itemSize, padding: 1.5 }}
           onPress={() => {
             if (isUploadingItem) return;
-            if (selectMode) toggleItem(item.uri);
+            if (selectMode && !uploading && !uploadingRef.current)
+              toggleItem(item.uri);
             else openMediaViewer(index);
           }}
           onLongPress={() => {
-            if (isUploadingItem) return;
+            if (isUploadingItem || uploading || uploadingRef.current) return;
             setSelectMode(true);
             toggleItem(item.uri);
           }}
@@ -1327,6 +1331,7 @@ export default function DeviceTabScreen() {
       toggleItem,
       cloudMatch,
       uploadingUris,
+      uploading,
     ],
   );
 
@@ -1376,7 +1381,11 @@ export default function DeviceTabScreen() {
             color="#7cc4ff"
           />
         </Pressable>
-        <Pressable style={styles.iconBtn} onPress={selectTop10NotInCloud}>
+        <Pressable
+          style={[styles.iconBtn, uploading && { opacity: 0.5 }]}
+          onPress={selectTop10NotInCloud}
+          disabled={uploading}
+        >
           <Ionicons name="checkmark-done" size={16} color="#7cc4ff" />
           <Text style={styles.sortTxt}>Топ 10</Text>
         </Pressable>
@@ -1411,7 +1420,7 @@ export default function DeviceTabScreen() {
           data={sortedMedia}
           numColumns={3}
           contentContainerStyle={
-            selectMode && selected.size > 0
+            !uploading && selectMode && selected.size > 0
               ? styles.listContentSelecting
               : styles.listContent
           }
@@ -1433,7 +1442,7 @@ export default function DeviceTabScreen() {
         />
       </View>
 
-      {selectMode && selected.size > 0 ? (
+      {!uploading && selectMode && selected.size > 0 ? (
         <View style={styles.bottomBar}>
           <Text style={styles.bottomTitle} numberOfLines={1}>
             Выбрано: {selected.size} · {formatBytes(selectedBytes)}

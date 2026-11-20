@@ -944,6 +944,8 @@ export default function CloudScreen() {
     activeCancelFnsRef.current.clear();
     setBatchMode("download");
     setBusyBatch(true);
+    setSelectMode(false);
+    setSelectedKeys(new Set());
     clearBannerTimer();
     setBatchBanner("");
 
@@ -1069,6 +1071,8 @@ export default function CloudScreen() {
           onPress: async () => {
             setBatchMode("delete");
             setBusyBatch(true);
+            setSelectMode(false);
+            setSelectedKeys(new Set());
             setBatchPct(0);
             setBatchStatus(
               `Удаление с устройства (${toDeleteLocal.length})...`,
@@ -1316,7 +1320,7 @@ export default function CloudScreen() {
         />
       </View>
 
-      {selectMode && selectedItems.length > 0 ? (
+      {!busyBatch && selectMode && selectedItems.length > 0 ? (
         <View style={styles.bottomBar}>
           <View style={{ flex: 1 }}>
             <Text style={styles.bottomTitle} numberOfLines={1}>
