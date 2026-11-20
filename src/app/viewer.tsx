@@ -46,7 +46,11 @@ import {
   VK_CLOUD_DIR,
 } from "../lib/downloads";
 import { extFromName, getSafeDownloadName } from "../lib/downloadName";
-import { normalizeLocalUri, toFileUri } from "../lib/localUri";
+import {
+  normalizeLocalUri,
+  toFileUri,
+  toLocalPath,
+} from "../lib/localUri";
 import {
   clearViewerSession,
   getViewerSession,
@@ -54,7 +58,16 @@ import {
   setViewerItems,
   ViewerItem,
 } from "../lib/viewerStore";
-import { deleteChatMessage, formatBytes, refreshDocUrl } from "../lib/vk";
+import {
+  deleteChatMessage,
+  formatBytes,
+  refreshDocUrl,
+  FloodControlError,
+} from "../lib/vk";
+import {
+  ensureUploadPrivacyConfirmed,
+  uploadLocalMediaItem,
+} from "../lib/upload";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 const PHOTO_EXTS = new Set([
@@ -418,8 +431,11 @@ export default function ViewerScreen() {
   const [downloading, setDownloading] = useState(false);
   const [deletingLocal, setDeletingLocal] = useState(false);
   const [deletingChat, setDeletingChat] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadPct, setUploadPct] = useState(0);
   const [downloadPct, setDownloadPct] = useState(0);
   const [isDownloaded, setIsDownloaded] = useState(false);
+  const mountedRef = useRef(true);
   const [showInfo, setShowInfo] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<{
     url: string;
@@ -530,7 +546,9 @@ export default function ViewerScreen() {
   }, [current, showInfo]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       clearViewerSession();
     };
   }, []);
@@ -736,6 +754,100 @@ export default function ViewerScreen() {
         },
       },
     ]);
+  };
+
+  const handleUploadToCloud = async () => {
+    const targetIndex = activeIndex;
+    const target = itemsRef.current[targetIndex];
+    if (
+      !target ||
+      !target.isLocal ||
+      target.inCloud ||
+      uploading ||
+      deletingLocal
+    ) {
+      return;
+    }
+
+    const s = await loadSettings();
+    if (!mountedRef.current) return;
+    if (!s.vkToken || !s.groupId || !s.peerId) {
+      Alert.alert(
+        "Нет настроек VK",
+        "Сначала заполни токен, ID группы и проверь VK на вкладке Настройки.",
+      );
+      return;
+    }
+
+    if (!(await ensureUploadPrivacyConfirmed())) return;
+    if (!mountedRef.current) return;
+
+    const fullPath = target.filePath || toLocalPath(target.url);
+    const cleanPath = fullPath.replace(/\/+$/, "");
+    const slashIdx = cleanPath.lastIndexOf("/");
+    const folderPath = slashIdx > 0 ? cleanPath.slice(0, slashIdx) : "";
+    const ext = (target.ext || extFromName(target.title)).toLowerCase();
+
+    setUploading(true);
+    setUploadPct(0);
+    let lastProgressUpdate = 0;
+
+    try {
+      const result = await uploadLocalMediaItem(
+        {
+          uri: target.url,
+          name: target.title,
+          ext,
+          size: target.size,
+          mtimeSec: target.mtimeSec ?? 0,
+          folderPath,
+        },
+        s,
+        {
+          onProgress: (frac) => {
+            if (!mountedRef.current) return;
+            const now = Date.now();
+            if (frac === 1 || now - lastProgressUpdate >= 200) {
+              lastProgressUpdate = now;
+              setUploadPct(Math.round(frac * 100));
+            }
+          },
+        },
+      );
+
+      if (result.cancelled || !mountedRef.current) return;
+
+      const next = itemsRef.current.map((it, idx) =>
+        idx === targetIndex
+          ? {
+              ...it,
+              inCloud: true,
+              url: result.localUri,
+              filePath: toLocalPath(result.localUri),
+              size: result.size,
+              mtimeSec: result.mtimeSec,
+            }
+          : it,
+      );
+      itemsRef.current = next;
+      setItems(next);
+      setViewerItems(next);
+    } catch (e: any) {
+      if (!mountedRef.current) return;
+      if (e instanceof FloodControlError) {
+        Alert.alert(
+          "Лимит ВК (100 сообщений за раз)",
+          "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженный файл остаётся в очереди и отправится при следующем запуске.",
+        );
+      } else {
+        Alert.alert("Ошибка загрузки", e?.message ?? String(e));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUploading(false);
+        setUploadPct(0);
+      }
+    }
   };
 
   const closeShareMenu = useCallback(() => {
@@ -976,13 +1088,48 @@ export default function ViewerScreen() {
                 </>
               )}
             </Pressable>
+          ) : current.isLocal && !current.inCloud ? (
+            <Pressable
+              style={[
+                styles.topBarUploadBtn,
+                (uploading || deletingLocal) && styles.btnDisabled,
+              ]}
+              onPress={handleUploadToCloud}
+              disabled={uploading || deletingLocal}
+            >
+              {uploading ? (
+                <View style={styles.btnContent}>
+                  <ActivityIndicator size="small" color="#fff" />
+                  <Text style={styles.topBarBtnText}>
+                    {uploadPct > 0 ? `Загрузка ${uploadPct}%` : "Загрузка..."}
+                  </Text>
+                </View>
+              ) : (
+                <>
+                  <Ionicons
+                    name="cloud-upload-outline"
+                    size={16}
+                    color="#fff"
+                  />
+                  <Text style={styles.topBarBtnText}>В облако</Text>
+                </>
+              )}
+            </Pressable>
+          ) : current.isLocal && current.inCloud ? (
+            <View style={styles.topBarInCloudBadge}>
+              <Ionicons name="cloud-done" size={15} color="#4cd97b" />
+              <Text style={styles.topBarInCloudText}>В облаке</Text>
+            </View>
           ) : null}
           <Pressable
             ref={moreBtnRef}
-            style={styles.topBarMoreBtn}
+            style={[
+              styles.topBarMoreBtn,
+              (sharing || uploading) && styles.btnDisabled,
+            ]}
             onPress={openShareMenu}
             hitSlop={8}
-            disabled={sharing}
+            disabled={sharing || uploading}
           >
             {sharing ? (
               <ActivityIndicator size="small" color="#f0f4f8" />
@@ -1000,14 +1147,18 @@ export default function ViewerScreen() {
           data={items}
           horizontal
           pagingEnabled
-          scrollEnabled={!isZoomed}
+          scrollEnabled={!isZoomed && !uploading}
           showsHorizontalScrollIndicator={false}
           initialScrollIndex={session.initialIndex}
           initialNumToRender={1}
           maxToRenderPerBatch={2}
           windowSize={3}
           keyExtractor={(item) =>
-            item.docKey ? item.docKey : `${item.msgId ?? "local"}_${item.url}`
+            item.docKey
+              ? item.docKey
+              : item.stableKey
+                ? item.stableKey
+                : `${item.msgId ?? "local"}_${item.url}`
           }
           getItemLayout={(_, index) => ({
             length: width,
@@ -1061,9 +1212,12 @@ export default function ViewerScreen() {
         ) : null}
         {current.isLocal ? (
           <Pressable
-            style={[styles.btnDeleteLocal, deletingLocal && styles.btnDisabled]}
+            style={[
+              styles.btnDeleteLocal,
+              (deletingLocal || uploading) && styles.btnDisabled,
+            ]}
             onPress={handleDeleteLocal}
-            disabled={deletingLocal}
+            disabled={deletingLocal || uploading}
           >
             {deletingLocal ? (
               <ActivityIndicator size="small" color="#fff" />
@@ -1081,10 +1235,10 @@ export default function ViewerScreen() {
                 style={[
                   styles.btnDeleteLocal,
                   styles.btnGrow,
-                  deletingLocal && styles.btnDisabled,
+                  (deletingLocal || uploading) && styles.btnDisabled,
                 ]}
                 onPress={handleDeleteFromDevice}
-                disabled={deletingLocal}
+                disabled={deletingLocal || uploading}
               >
                 {deletingLocal ? (
                   <ActivityIndicator size="small" color="#fff" />
@@ -1178,7 +1332,7 @@ export default function ViewerScreen() {
             <View style={styles.modalRow}>
               <Text style={styles.modalLabel}>Статус</Text>
               <Text style={styles.modalValue}>
-                {current.msgId
+                {current.msgId || current.inCloud
                   ? "Загружено в облако"
                   : isDownloaded
                     ? "Скачано из облака"
@@ -1286,6 +1440,32 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: 8,
+  },
+  topBarUploadBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#2d7ff9",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  topBarInCloudBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(38, 155, 75, 0.16)",
+    borderWidth: 1,
+    borderColor: "rgba(76, 217, 123, 0.35)",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  topBarInCloudText: {
+    color: "#4cd97b",
+    fontSize: 12,
+    fontWeight: "600",
   },
   topBarBtn: {
     flexDirection: "row",

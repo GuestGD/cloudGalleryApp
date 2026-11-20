@@ -9,6 +9,12 @@ export interface ViewerItem {
   text?: string;
   isLocal?: boolean;
   filePath?: string;
+  /** Признак, что локальный файл уже присутствует в облаке. */
+  inCloud?: boolean;
+  /** Дата изменения файла (сек), для выгрузки прямо из просмотра. */
+  mtimeSec?: number;
+  /** Стабильный ключ слайда, чтобы перенос файла после выгрузки не сбрасывал просмотр. */
+  stableKey?: string;
   /** Размеры из preview VK: показываются в «Свойствах» без скачивания (P-09). */
   width?: number;
   height?: number;

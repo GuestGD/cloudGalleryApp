@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
-import { Pressable, StyleSheet } from "react-native";
 import React from "react";
+import { Pressable, StyleSheet } from "react-native";
 
 export type ScrollToTopButtonProps = {
   /** Кнопка видна, только когда список прокручен ниже порога. */
@@ -10,7 +10,7 @@ export type ScrollToTopButtonProps = {
 
 /**
  * Компактная полупрозрачная кнопка «Наверх», позиционируемая родителем
- * абсолютно поверх плиток списка (left/top/z-index задаёт родительский
+ * абсолютно поверх плиток списка (right/top/z-index задаёт родительский
  * контейнер с position: "relative").
  */
 export default function ScrollToTopButton({
@@ -34,7 +34,7 @@ const styles = StyleSheet.create({
   btn: {
     position: "absolute",
     top: 10,
-    left: 10,
+    right: 10,
     width: 40,
     height: 40,
     borderRadius: 20,

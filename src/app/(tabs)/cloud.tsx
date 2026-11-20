@@ -22,6 +22,7 @@ import {
   TextInput,
   useWindowDimensions,
   View,
+  ViewInstance,
 } from "react-native";
 import ScrollToTopButton from "../../components/ScrollToTopButton";
 import {
@@ -36,9 +37,16 @@ import {
   replaceCloudDocs,
   updateCloudDocUrls,
   upsertCloudDocs,
-  type CloudDocsSortMode,
+  type CloudDocsSortDirection,
+  type CloudDocsSortField,
   type CloudTagCount,
 } from "../../lib/db";
+import SortMenuModal, {
+  formatSortButtonLabel,
+  type SortAnchor,
+  type SortDirection,
+  type SortField,
+} from "../../components/SortMenuModal";
 import {
   deleteDownloaded,
   downloadCloudDoc,
@@ -57,7 +65,6 @@ import {
   SyncCancelledError,
 } from "../../lib/vk";
 
-type SortMode = CloudDocsSortMode;
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 const PHOTO_EXTS = new Set(["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"]);
 const TAGS_LIMIT = 20;
@@ -180,7 +187,7 @@ const CloudTile = React.memo(function CloudTile({
 
 export default function CloudScreen() {
   const router = useRouter();
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const itemSize = Math.floor((width - 8) / 3);
 
   const [docs, setDocs] = useState<CloudDoc[]>([]);
@@ -196,7 +203,11 @@ export default function CloudScreen() {
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string>("all");
-  const [sortMode, setSortMode] = useState<SortMode>("newest");
+  const [sortField, setSortField] = useState<SortField>("date");
+  const [sortDir, setSortDir] = useState<SortDirection>("desc");
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [sortAnchor, setSortAnchor] = useState<SortAnchor | null>(null);
+  const sortBtnRef = useRef<ViewInstance | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [progressText, setProgressText] = useState("");
   // Счётчик перезагрузки: меняется после синхронизации/возврата на экран.
@@ -305,7 +316,8 @@ export default function CloudScreen() {
           queryCloudDocs({
             query: debouncedQuery,
             tag: activeTag === "all" ? "" : activeTag,
-            sortMode,
+            sortField: sortField as CloudDocsSortField,
+            sortDir: sortDir as CloudDocsSortDirection,
           }),
           getTopCloudTags(TAGS_LIMIT),
           getCloudDocsTotalCount(),
@@ -324,7 +336,7 @@ export default function CloudScreen() {
     return () => {
       cancelled = true;
     };
-  }, [debouncedQuery, activeTag, sortMode, reloadToken]);
+  }, [debouncedQuery, activeTag, sortField, sortDir, reloadToken]);
 
   useFocusEffect(
     useCallback(() => {
@@ -670,11 +682,31 @@ export default function CloudScreen() {
     return { toDownload: dl, toDeleteLocal: del, selectedBytes: bytes };
   }, [selectedItems, downloadedKeys]);
 
-  const cycleSort = () => {
-    setSortMode((prev) =>
-      prev === "newest" ? "size" : prev === "size" ? "name" : "newest",
-    );
-  };
+  const openSortMenu = useCallback(() => {
+    const btn = sortBtnRef.current;
+    if (btn) {
+      btn.measureInWindow((x, y, w, h) => {
+        const right = Math.max(8, width - (x + w));
+        const top = Math.min(
+          Math.max(8, y + h + 6),
+          Math.max(8, height - 340),
+        );
+        setSortAnchor({ top, right });
+        setSortMenuOpen(true);
+      });
+      return;
+    }
+    setSortAnchor({ top: 96, right: 12 });
+    setSortMenuOpen(true);
+  }, [height, width]);
+
+  const handleChangeSort = useCallback(
+    (field: SortField, dir: SortDirection) => {
+      setSortField(field);
+      setSortDir(dir);
+    },
+    [],
+  );
 
   // Показываем кнопку «Наверх» только после скролла ниже 300 пкс, и только
   // при смене флага — иначе на каждый тик onScroll будет ререндер списка.
@@ -981,15 +1013,20 @@ export default function CloudScreen() {
           placeholder="Поиск по имени или #тегу..."
           placeholderTextColor="#6b7688"
         />
-        <Pressable style={styles.iconBtn} onPress={cycleSort}>
+        <Pressable
+          ref={sortBtnRef}
+          style={styles.iconBtn}
+          onPress={openSortMenu}
+        >
           <Ionicons name="swap-vertical" size={18} color="#f0f4f8" />
           <Text style={styles.sortTxt}>
-            {sortMode === "newest"
-              ? "Новые"
-              : sortMode === "size"
-                ? "Размер"
-                : "Имя"}
+            {formatSortButtonLabel(sortField)}
           </Text>
+          <Ionicons
+            name={sortDir === "asc" ? "arrow-up" : "arrow-down"}
+            size={13}
+            color="#7cc4ff"
+          />
         </Pressable>
         <Pressable
           style={[
@@ -1172,6 +1209,15 @@ export default function CloudScreen() {
           ) : null}
         </View>
       ) : null}
+
+      <SortMenuModal
+        visible={sortMenuOpen}
+        anchor={sortAnchor}
+        sortField={sortField}
+        sortDir={sortDir}
+        onChangeSort={handleChangeSort}
+        onClose={() => setSortMenuOpen(false)}
+      />
     </View>
   );
 }

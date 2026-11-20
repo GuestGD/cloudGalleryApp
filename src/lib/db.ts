@@ -43,10 +43,15 @@ export interface CloudDocUrlUpdate {
 }
 
 export type CloudDocsSortMode = "newest" | "size" | "name";
+export type CloudDocsSortField = "date" | "size" | "name";
+export type CloudDocsSortDirection = "asc" | "desc";
 
 export interface CloudDocsQuery {
   query?: string;
   tag?: string;
+  sortField?: CloudDocsSortField;
+  sortDir?: CloudDocsSortDirection;
+  /** Оставлено для обратной совместимости; приоритет у sortField + sortDir. */
   sortMode?: CloudDocsSortMode;
 }
 
@@ -601,6 +606,8 @@ function escapeLikePattern(value: string): string {
 export async function queryCloudDocs({
   query = "",
   tag = "",
+  sortField,
+  sortDir,
   sortMode = "newest",
 }: CloudDocsQuery = {}): Promise<CloudDocsQueryResult> {
   const db = await getDb();
@@ -618,12 +625,34 @@ export async function queryCloudDocs({
     params.push(tag);
   }
   const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
-  const orderSql =
-    sortMode === "size"
-      ? "ORDER BY size DESC, msg_id DESC"
+
+  const resolvedField: CloudDocsSortField =
+    sortField ??
+    (sortMode === "size"
+      ? "size"
       : sortMode === "name"
-        ? "ORDER BY title_lc ASC, msg_id DESC"
-        : "ORDER BY msg_id DESC";
+        ? "name"
+        : "date");
+  const resolvedDir: CloudDocsSortDirection =
+    sortDir ?? (resolvedField === "name" ? "asc" : "desc");
+
+  let orderSql: string;
+  if (resolvedField === "size") {
+    orderSql =
+      resolvedDir === "asc"
+        ? "ORDER BY size ASC, msg_id ASC"
+        : "ORDER BY size DESC, msg_id DESC";
+  } else if (resolvedField === "name") {
+    orderSql =
+      resolvedDir === "desc"
+        ? "ORDER BY title_lc DESC, msg_id DESC"
+        : "ORDER BY title_lc ASC, msg_id DESC";
+  } else {
+    orderSql =
+      resolvedDir === "asc"
+        ? "ORDER BY date ASC, msg_id ASC"
+        : "ORDER BY date DESC, msg_id DESC";
+  }
 
   const docs = await db.getAllAsync<CloudDoc>(
     `SELECT * FROM cloud_docs${whereSql} ${orderSql}`,
