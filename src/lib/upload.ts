@@ -36,6 +36,7 @@ const PHOTO_EXTS = new Set([
   "heif",
   "gif",
 ]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 
 // Сериализует создание/дополнение альбомов через MediaLibrary.
 const albumMutex = createMutex();
@@ -361,10 +362,13 @@ export async function uploadLocalMediaItem(
       );
     }
     if (savedDoc) {
-      if (
-        PHOTO_EXTS.has(item.ext.toLowerCase()) &&
-        !savedDoc?.preview?.photo?.sizes
-      ) {
+      const extLower = item.ext.toLowerCase();
+      const isMedia =
+        PHOTO_EXTS.has(extLower) || VIDEO_EXTS.has(extLower);
+      // VK иногда отдаёт превью документа асинхронно (после обработки в
+      // Docs). Для фото и видео повторно запрашиваем сообщение, если
+      // превью ещё не появилось — messages.getById может его уже вернуть.
+      if (isMedia && !savedDoc?.preview?.photo?.sizes) {
         const refetched = await fetchDocFromMessage(
           settings.vkToken,
           peerId,

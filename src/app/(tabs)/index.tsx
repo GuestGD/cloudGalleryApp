@@ -338,7 +338,7 @@ function isInCloud(index: CloudMatchIndex, item: MediaEntry): boolean {
 
 export default function DeviceTabScreen() {
   const router = useRouter();
-  const { width, height } = useWindowDimensions();
+  const { width } = useWindowDimensions();
   const itemSize = Math.floor((width - 8) / 3);
   const scanIdRef = useRef(0);
   // Защита от обновлений состояния после размонтирования экрана (B-27).
@@ -807,19 +807,16 @@ export default function DeviceTabScreen() {
     const btn = sortBtnRef.current;
     if (btn) {
       btn.measureInWindow((x, y, w, h) => {
-        const right = Math.max(8, width - (x + w));
-        const top = Math.min(
-          Math.max(8, y + h + 6),
-          Math.max(8, height - 340),
-        );
-        setSortAnchor({ top, right });
+        // Геометрия кнопки уходит в SortMenuModal, там clamping от краёв экрана.
+        setSortAnchor({ buttonRect: { x, y, w, h } });
         setSortMenuOpen(true);
       });
       return;
     }
-    setSortAnchor({ top: 96, right: 12 });
+    // Fallback: привязка к верхней панели, clamping — внутри модалки.
+    setSortAnchor({ buttonRect: { x: 0, y: 96, w: 0, h: 0 } });
     setSortMenuOpen(true);
-  }, [height, width]);
+  }, []);
 
   const handleChangeSort = useCallback(
     (field: SortField, dir: SortDirection) => {

@@ -1037,20 +1037,20 @@ export async function updateCloudDocUrls(
  * Документы, чья временная ссылка (url) не обновлялась дольше maxAgeSec.
  * Ссылки VK протухают, поэтому их нужно периодически освежать (B-06).
  */
-export async function getStaleCloudDocs(
-  maxAgeSec: number,
-  limit = 500,
-): Promise<CloudDoc[]> {
+export async function getStaleCloudDocs(maxAgeSec: number): Promise<CloudDoc[]> {
   const db = await getDb();
   const cutoff = Math.floor(Date.now() / 1000) - maxAgeSec;
+  // Без искусственного лимита: иначе в облаке > 500 файлов самые старые
+  // никогда не дождутся обновления ссылок (хвост ORDER BY msg_id DESC).
+  // refreshDocUrlsForMessages уже режет пачки по 100 id — ограничение не нужно.
   return db.getAllAsync<CloudDoc>(
     `SELECT * FROM cloud_docs
      WHERE (url_fetched_at <= ? AND url <> '')
         OR (preview_url = '' AND url <> '' AND ext IN ('jpg','jpeg','png','webp','heic','heif','gif'))
-     ORDER BY msg_id DESC
-     LIMIT ?`,
+        OR (preview_url = '' AND url <> '' AND ext IN ('mp4','mov','mkv','avi','3gp','webm') AND url_fetched_at <= ?)
+     ORDER BY msg_id DESC`,
     cutoff,
-    limit,
+    cutoff,
   );
 }
 

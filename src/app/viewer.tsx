@@ -43,6 +43,8 @@ import {
   downloadDocToVkCloud,
   ensureDownloadPermission,
   isDocDownloaded,
+  isDocDownloading,
+  subscribeDocDownload,
   VK_CLOUD_DIR,
 } from "../lib/downloads";
 import { extFromName, getSafeDownloadName } from "../lib/downloadName";
@@ -106,6 +108,83 @@ function extractHttpStatus(err: unknown): number {
 function ensureShareTmpDir(): void {
   const dir = getShareTmpDir();
   if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+}
+
+/**
+ * Временный кэш картинок просмотра: когда expo-image не смогла открыть
+ * VK-ссылку (редирект https://vk.com/doc… / таймаут / 403 после обновления
+ * ссылки), качаем тот же файл через LegacyFS.downloadAsync (следует за
+ * редиректами) во временную папку и открываем уже file:// — файл, который
+ * реально доступен в ВК, гарантированно откроется во весь экран.
+ */
+const VIEWER_TMP_DIR = new Directory(Paths.cache, "viewer_tmp");
+const VIEWER_CACHE_MAX_FILES = 40;
+
+async function enforceViewerCacheLimit(): Promise<void> {
+  try {
+    if (!VIEWER_TMP_DIR.exists) return;
+    const entries = VIEWER_TMP_DIR.list().filter((e) => e instanceof File);
+    if (entries.length <= VIEWER_CACHE_MAX_FILES) return;
+    const withMtime = await Promise.all(
+      entries.map(async (e) => {
+        const info = await LegacyFS.getInfoAsync(e.uri);
+        return {
+          entry: e as File,
+          mtime: info.exists ? Number(info.modificationTime ?? 0) : 0,
+        };
+      }),
+    );
+    withMtime.sort((a, b) => a.mtime - b.mtime);
+    for (const { entry } of withMtime.slice(
+      0,
+      entries.length - VIEWER_CACHE_MAX_FILES,
+    )) {
+      try {
+        entry.delete();
+      } catch {}
+    }
+  } catch {}
+}
+
+async function downloadImageToViewerCache(
+  url: string,
+  title: string,
+  docKey?: string,
+): Promise<string | null> {
+  try {
+    if (!VIEWER_TMP_DIR.exists)
+      VIEWER_TMP_DIR.create({ intermediates: true, idempotent: true });
+    await enforceViewerCacheLimit();
+    const safeName =
+      getSafeDownloadName(title, extFromName(title)) ||
+      `viewer_${Date.now()}`;
+    const fileName = docKey ? `${safeName}_${docKey}` : safeName;
+    const dest = new File(VIEWER_TMP_DIR, fileName);
+    try {
+      if (dest.exists) dest.delete();
+    } catch {}
+    const res = await LegacyFS.downloadAsync(url, dest.uri);
+    if (!res || (res.status != null && (res.status < 200 || res.status >= 300))) {
+      return null;
+    }
+    if (!(await fileExistsAsync(dest.uri))) return null;
+    return normalizeLocalUri(dest.uri);
+  } catch {
+    return null;
+  }
+}
+
+async function cleanupViewerTmp(): Promise<void> {
+  try {
+    if (!VIEWER_TMP_DIR.exists) return;
+    for (const entry of VIEWER_TMP_DIR.list()) {
+      if (entry instanceof File) {
+        try {
+          entry.delete();
+        } catch {}
+      }
+    }
+  } catch {}
 }
 
 /**
@@ -205,18 +284,23 @@ function mimeTypeFor(ext: string): { mimeType: string; uti?: string } {
 
 function ZoomableImage({
   uri,
+  previewUri,
   width,
   height,
   isZoomed,
   onZoomChange,
   onError,
+  onLoad,
 }: {
   uri: string;
+  /** Превью/миниатюра: показывается вместо чёного экрана во время загрузки оригинала. */
+  previewUri?: string;
   width: number;
   height: number;
   isZoomed: boolean;
   onZoomChange: (zoomed: boolean) => void;
-  onError?: () => void;
+  onError?: (message: string) => void;
+  onLoad?: () => void;
 }) {
   const scale = useSharedValue(1);
   const savedScale = useSharedValue(1);
@@ -224,6 +308,37 @@ function ZoomableImage({
   const ty = useSharedValue(0);
   const savedTx = useSharedValue(0);
   const savedTy = useSharedValue(0);
+  const [loading, setLoading] = useState(uri.startsWith("file://") ? false : true);
+  const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  // URI, который уже успешно загрузился (onLoad сработал) — чтобы не
+  // перетирать loading в true при повторном входе в эффект по тому же uri
+  // (экпо-image может не вызвать onLoad повторно для памяти/диска).
+  const loadedUriRef = useRef<string | null>(null);
+
+  // source/placeholder мемоизированы по uri/previewUri: иначе expo-image
+  // получает новые inline-объекты на каждый рендер и перезапускает загрузку.
+  const source = useMemo(() => ({ uri }), [uri]);
+  const placeholder = useMemo(
+    () => (previewUri ? { uri: previewUri } : undefined),
+    [previewUri],
+  );
+
+  // При смене URI сбрасываем ошибку и начинаем загрузку заново: сетевые URI
+  // грузятся (спиннер показывается), file:// считаются сразу доступными.
+  useEffect(() => {
+    mountedRef.current = true;
+    const isFile = uri.startsWith("file://");
+    // Кэшированный uri, который уже прогрузился — не сбрасываем loading в
+    // true: expo-image может не вызвать onLoad повторно для памяти/диска,
+    // и спиннер зависнет навсегда.
+    if (!isFile && loadedUriRef.current === uri) return;
+    setError(null);
+    setLoading(!isFile);
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [uri]);
 
   const clampPan = (val: number, maxVal: number) => {
     "worklet";
@@ -321,15 +436,60 @@ function ZoomableImage({
     ],
   }));
 
+  const handleLoad = useCallback(() => {
+    if (!mountedRef.current) return;
+    loadedUriRef.current = uri;
+    setLoading(false);
+    setError(null);
+    onLoad?.();
+  }, [onLoad, setLoading, setError, uri]);
+
+  const handleError = useCallback(
+    (e: any) => {
+      if (!mountedRef.current) return;
+      const message = (e as { error?: string })?.error ?? "Не удалось загрузить изображение";
+      setError(message);
+      setLoading(false);
+      onError?.(message);
+    },
+    [onError, setLoading, setError],
+  );
+  
   return (
     <GestureDetector gesture={composed}>
       <Animated.View style={[{ width, height }, styles.center, animStyle]}>
         <Image
-          source={{ uri }}
+          source={source}
+          placeholder={placeholder}
+          placeholderContentFit="contain"
+          cachePolicy="memory-disk"
+          transition={120}
           style={styles.media}
           contentFit="contain"
-          onError={onError}
+          onLoadStart={() => {
+            setError(null);
+            setLoading(true);
+          }}
+          onLoad={handleLoad}
+          onError={handleError}
         />
+        {/* Индикатор загрузки — абсолютный оверлей вне зоны анимации зума;
+            никогда не заходит под нижнюю панель (footer). */}
+        {loading && !error && (
+          <View style={styles.loadingOverlay} pointerEvents="none">
+            {previewUri ? (
+              // Миниатюра уже видна пользователю — компактная плашка
+              // «докачиваем оригинал» в видимой верхней части области.
+              <View style={styles.loadingBadge}>
+                <ActivityIndicator size="small" color="#f0f4f8" />
+                <Text style={styles.loadingText}>Загрузка оригинала…</Text>
+              </View>
+            ) : (
+              // Нет превью — экран чёрный, спиннер ровно по центру области просмотра.
+              <ActivityIndicator size="large" color="#f0f4f8" />
+            )}
+          </View>
+        )}
       </Animated.View>
     </GestureDetector>
   );
@@ -453,9 +613,23 @@ export default function ViewerScreen() {
   const current = items[activeIndex];
   const showTopBar = Boolean(current && (current.isLocal || !!current.msgId));
   const itemsRef = useRef(items);
-  // Одна попытка обновления на документ: битый файл не должен вызывать
-  // бесконечный цикл «ошибка → refresh → та же ошибка».
-  const refreshAttemptedRef = useRef<Set<string>>(new Set());
+  const currentKey = current ? (current.docKey ?? current.url) : "";
+  // Ресурс просмотра по ключу слайда (docKey ?? url): локальная копия
+  // (file://) приоритетнее временной ссылки VK, которая может протухнуть.
+  // Хранение по ключу — вместо единого sourceUri на весь экран — позволяет
+  // каждому слайду (в т.ч. предпредзагруженным windowSize={3}) загружать
+  // свою актуальную ссылку.
+  const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
+  const resolvedUrlsRef = useRef(resolvedUrls);
+  resolvedUrlsRef.current = resolvedUrls;
+  // Ошибки загрузки по ключу слайда; оверлей с «Повторить» показывается только
+  // для текущего слайда — ошибки неактивных слайдов записываются, но не всплывают.
+  const [slideErrors, setSlideErrors] = useState<Record<string, string>>({});
+  // doc_key, для которых уже один раз пытались refreshStaleUrl (защита от цикла).
+  const retriedKeysRef = useRef<Set<string>>(new Set());
+  // Инкремент пересобирает ZoomableImage/ActiveVideoSlide — форсирует
+  // повторную загрузку после «Повторить» или обновления ссылки.
+  const [imageVersion, setImageVersion] = useState(0);
 
   useEffect(() => {
     itemsRef.current = items;
@@ -466,61 +640,131 @@ export default function ViewerScreen() {
    * один раз запрашиваем свежий url, сохраняем его в cloud_docs и
    * подменяем в текущей сессии просмотра.
    */
-  const refreshStaleUrl = useCallback(async (item: ViewerItem | undefined) => {
-    if (!item || item.isLocal || !item.docKey || !item.msgId) return;
-    const docKey = item.docKey;
-    if (refreshAttemptedRef.current.has(docKey)) return;
-    refreshAttemptedRef.current.add(docKey);
-
-    try {
-      const s = await loadSettings();
-      if (!s.vkToken || !s.peerId) return;
-      const fresh = await refreshDocUrl(
-        s.vkToken,
-        Number(s.peerId),
-        item.msgId,
-        docKey,
-      );
-      if (!fresh || fresh === item.url) return;
-
-      await updateCloudDocUrls([{ docKey, url: fresh }]);
-      const next = itemsRef.current.map((it) =>
-        it.docKey === docKey ? { ...it, url: fresh } : it,
-      );
-      itemsRef.current = next;
-      setItems(next);
-      setViewerItems(next);
-    } catch (error) {
-      if (__DEV__) {
-        console.warn("refreshStaleUrl failed:", error);
+  /**
+   * Временная ссылка VK протухает. Запрашиваем свежий url через
+   * messages.getById, сохраняем в cloud_docs и подменяем в сессии просмотра.
+   * Вызов можно повторять (блокировки на «один раз» больше нет — повтор
+   * инициируется только пользователем кнопкой «Повторить»).
+   */
+  const refreshStaleUrl = useCallback(
+    async (item: ViewerItem | undefined): Promise<string | null> => {
+      if (!item || item.isLocal || !item.docKey || !item.msgId) return null;
+      const docKey = item.docKey;
+      try {
+        const s = await loadSettings();
+        if (!s.vkToken || !s.peerId) return null;
+        const fresh = await refreshDocUrl(
+          s.vkToken,
+          Number(s.peerId),
+          item.msgId,
+          docKey,
+        );
+        if (!fresh) return null;
+        await updateCloudDocUrls([{ docKey, url: fresh }]);
+        const next = itemsRef.current.map((it) =>
+          it.docKey === docKey ? { ...it, url: fresh } : it,
+        );
+        itemsRef.current = next;
+        setItems(next);
+        setViewerItems(next);
+        return fresh === item.url ? null : fresh;
+      } catch (error) {
+        if (__DEV__) {
+          console.warn("refreshStaleUrl failed:", error);
+        }
+        return null;
       }
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     let cancelled = false;
 
-    const syncDownloadedFlag = async () => {
-      if (!current || current.isLocal || !current.docKey) {
-        if (!cancelled) setIsDownloaded(false);
+    const resolveSourceAndStatus = async () => {
+      if (!current) {
+        if (!cancelled) {
+          setIsDownloaded(false);
+          setDownloading(false);
+          setDownloadPct(0);
+        }
+        return;
+      }
+      if (current.isLocal || !current.docKey) {
+        if (!cancelled) {
+          setResolvedUrls((prev) => ({ ...prev, [currentKey]: current.url }));
+          setIsDownloaded(false);
+          setDownloading(false);
+          setDownloadPct(0);
+        }
         return;
       }
       let downloaded = false;
+      let downloading = false;
       try {
         downloaded = await isDocDownloaded(current.docKey);
+        downloading = isDocDownloading(current.docKey);
       } catch {
         downloaded = false;
+        downloading = false;
       }
-      if (!cancelled) setIsDownloaded(downloaded);
+      // Локальная копия (file://) приоритетнее временной ссылки VK, которая
+      // может протухнуть или выдавать редирект/ошибку в expo-image.
+      const local = current.localUri;
+      if (!cancelled) {
+        setResolvedUrls((prev) => ({
+          ...prev,
+          [currentKey]: downloaded && local ? local : current.url,
+        }));
+        setIsDownloaded(downloaded);
+        setDownloading(downloading);
+        if (!downloaded && !downloading) setDownloadPct(0);
+      }
     };
 
     // Проверка асинхронная, поэтому setState не вызывается синхронно в эффекте.
-    void syncDownloadedFlag();
+    void resolveSourceAndStatus();
+
+    // Подписка на прогресс фоновой загрузки того же документа (начиналась,
+    // например, на другом экране или до размонтирования этого экрана).
+    let unsubscribe: (() => void) | undefined;
+    if (current?.docKey) {
+      unsubscribe = subscribeDocDownload(
+        current.docKey,
+        (frac) => {
+          if (!cancelled) {
+            setDownloading(true);
+            setDownloadPct(Math.round(frac * 100));
+            setIsDownloaded(false);
+          }
+        },
+        (ok, errorMessage) => {
+          if (!cancelled) {
+            setDownloading(false);
+            setDownloadPct(ok ? 100 : 0);
+            if (ok) {
+              setIsDownloaded(true);
+              if (current.localUri) {
+                const localUri = current.localUri;
+                setResolvedUrls((prev) => {
+                  const next: Record<string, string> = { ...prev };
+                  next[currentKey] = localUri;
+                  return next;
+                });
+              }
+            } else {
+              setIsDownloaded(false);
+            }
+          }
+        },
+      );
+    }
 
     return () => {
       cancelled = true;
+      unsubscribe?.();
     };
-  }, [current]);
+  }, [current, currentKey]);
 
   useEffect(() => {
     if (!current || !showInfo) return;
@@ -550,12 +794,81 @@ export default function ViewerScreen() {
     return () => {
       mountedRef.current = false;
       clearViewerSession();
+      void cleanupViewerTmp();
     };
   }, []);
 
   const handleZoomChange = useCallback((zoomed: boolean) => {
     setIsZoomed(zoomed);
   }, []);
+
+  /**
+   * Ошибка загрузки слайда: запоминает по ключа слайда, один раз пробует
+   * обновить протухшую ссылку VK, а при неудаче — скачивает файл во
+   * временный кэш как file:// (надёжный fallback для vk.com/doc…).
+   */
+  const handleSlideError = useCallback(
+    async (item: ViewerItem, message: string) => {
+      if (!mountedRef.current) return;
+      const key = item.docKey ?? item.url;
+      const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
+      // Очищаем ошибку сразу при запуске восстановления, чтобы оверлей с
+      // «Повторить» не застрял на экране (в т. ч. для видео, у которого нет
+      // onLoad, который бы очистил ошибку после успешной загрузки).
+      setSlideErrors((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+
+      const alreadyRetried = retriedKeysRef.current.has(key);
+      if (!alreadyRetried && item.docKey && item.msgId) {
+        retriedKeysRef.current.add(key);
+        const fresh = await refreshStaleUrl(item);
+        if (!mountedRef.current) return;
+        if (fresh) {
+          setResolvedUrls((prev) => ({ ...prev, [key]: fresh }));
+          setImageVersion((v) => v + 1);
+          return; // ждём повторной загрузки уже по свежей ссылке
+        }
+      }
+
+      // Fallback для VK-ссылок: только для изображений — не скачиваем тяжёлое
+      // видео целиком в кэш картинок. Для видео оверлей ошибки останется,
+      // пользователь сможет нажать «Повторить».
+      const sourceUrl = resolvedUrlsRef.current[key] ?? item.url;
+      if (!isVideo && sourceUrl.startsWith("http")) {
+        const cached = await downloadImageToViewerCache(
+          sourceUrl,
+          item.title,
+          item.docKey,
+        );
+        if (!mountedRef.current) return;
+        if (cached) {
+          setResolvedUrls((prev) => ({ ...prev, [key]: cached }));
+          setImageVersion((v) => v + 1);
+          return;
+        }
+      }
+
+      // Все попытки восстановления исчерпаны — фиксируем ошибку, оверлей
+      // с «Повторить» покажется для текущего слайда.
+      setSlideErrors((prev) => ({ ...prev, [key]: message }));
+    },
+    [refreshStaleUrl],
+  );
+
+  const handleRetrySlide = useCallback(async () => {
+    if (!current) return;
+    const key = currentKey;
+    retriedKeysRef.current.delete(key); // разрешить повторную попытку refresh
+    setSlideErrors((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    await handleSlideError(current, slideErrors[key] ?? "Повторная загрузка");
+  }, [current, currentKey, slideErrors, handleSlideError]);
 
   // Прямой объект options (не функция): иначе Expo Router ругается на
   // «Stack.Screen: Function-form options are not supported».
@@ -580,7 +893,16 @@ export default function ViewerScreen() {
   );
 
   const handleDownload = async () => {
-    if (!current || isDownloaded || downloading) return;
+    if (!current) return;
+    // Модульный реестр уже дедуплицирует загрузки по docKey, но дублирующий
+    // тап не должен сбрасывать UI-прогресс фоновой загрузки.
+    if (
+      isDownloaded ||
+      (current.docKey && isDocDownloading(current.docKey))
+    ) {
+      return;
+    }
+    if (!mountedRef.current) return;
     setDownloading(true);
     setDownloadPct(0);
     try {
@@ -592,10 +914,13 @@ export default function ViewerScreen() {
       if (isMediaFile) {
         const ok = await ensureDownloadPermission();
         if (!ok) {
+          if (!mountedRef.current) return;
           Alert.alert(
             "Нет доступа",
             "Разреши сохранение в галерею или выдай «Доступ ко всем файлам» в настройках Android.",
           );
+          setDownloading(false);
+          setDownloadPct(0);
           return;
         }
       }
@@ -616,10 +941,13 @@ export default function ViewerScreen() {
           onProgress: (frac) => setDownloadPct(Math.round(frac * 100)),
         });
       }
+      if (!mountedRef.current) return;
       setIsDownloaded(true);
     } catch (e: any) {
+      if (!mountedRef.current) return;
       Alert.alert("Ошибка скачивания", e?.message ?? String(e));
     } finally {
+      if (!mountedRef.current) return;
       setDownloading(false);
       setDownloadPct(0);
     }
@@ -634,23 +962,28 @@ export default function ViewerScreen() {
       );
       return;
     }
+    if (!mountedRef.current) return;
     setDeletingLocal(true);
     try {
       // Удаляем ровно эту локальную копию по doc_key (B-02).
       const res = await deleteDownloaded([{ docKey: current.docKey }]);
+      if (!mountedRef.current) return;
       setIsDownloaded(await isDocDownloaded(current.docKey));
       if (res.failed > 0) {
         Alert.alert("Ошибка", "Не удалось удалить файл с устройства.");
       }
     } catch (e: any) {
+      if (!mountedRef.current) return;
       Alert.alert("Ошибка", e?.message ?? String(e));
     } finally {
+      if (!mountedRef.current) return;
       setDeletingLocal(false);
     }
   };
 
   const handleDeleteLocal = async () => {
     if (!current || deletingLocal) return;
+    if (!mountedRef.current) return;
     setDeletingLocal(true);
     try {
       const confirmed = await new Promise<boolean>((resolve) => {
@@ -689,16 +1022,20 @@ export default function ViewerScreen() {
 
       const next = items.filter((_, idx) => idx !== activeIndex);
       if (!next.length) {
+        if (!mountedRef.current) return;
         router.back();
         return;
       }
+      if (!mountedRef.current) return;
       setIsZoomed(false);
       setViewerItems(next);
       setItems(next);
       setActiveIndex((prev) => Math.min(prev, next.length - 1));
     } catch (e: any) {
+      if (!mountedRef.current) return;
       Alert.alert("Ошибка", e?.message ?? String(e));
     } finally {
+      if (!mountedRef.current) return;
       setDeletingLocal(false);
     }
   };
@@ -726,6 +1063,7 @@ export default function ViewerScreen() {
         text: "Удалить",
         style: "destructive",
         onPress: async () => {
+          if (!mountedRef.current) return;
           setDeletingChat(true);
           try {
             const s = await loadSettings();
@@ -739,16 +1077,20 @@ export default function ViewerScreen() {
 
             const next = items.filter((i) => i.msgId !== msgId);
             if (!next.length) {
+              if (!mountedRef.current) return;
               router.back();
               return;
             }
+            if (!mountedRef.current) return;
             setIsZoomed(false);
             setViewerItems(next);
             setItems(next);
             setActiveIndex((prev) => Math.min(prev, next.length - 1));
           } catch (e: any) {
+            if (!mountedRef.current) return;
             Alert.alert("Ошибка", e?.message ?? String(e));
           } finally {
+            if (!mountedRef.current) return;
             setDeletingChat(false);
           }
         },
@@ -1047,6 +1389,10 @@ export default function ViewerScreen() {
     knownCloudDimensions ??
     (mediaInfo && mediaInfo.url === current.url ? mediaInfo : null);
 
+  // Ошибка загрузки текущего слайда (записывается по ключу слайда, но
+  // оверлей показывается только для текущего).
+  const currentError = currentKey ? slideErrors[currentKey] : null;
+
   // Описания пунктов меню «Ещё» — легко расширяется новыми действиями:
   // добавьте новый объект с id/label/icon/onPress (и при besoin disabled/danger).
   const shareMenuItems = [
@@ -1153,6 +1499,7 @@ export default function ViewerScreen() {
           initialNumToRender={1}
           maxToRenderPerBatch={2}
           windowSize={3}
+          extraData={resolvedUrls}
           keyExtractor={(item) =>
             item.docKey
               ? item.docKey
@@ -1174,31 +1521,64 @@ export default function ViewerScreen() {
           }}
           renderItem={({ item, index }) => {
             const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
+            const isActiveSlide = index === activeIndex;
+            const key = item.docKey ?? item.url;
+            // Каждый слайд грузит свой актуальный uri: разрешённый источник
+            // (локальная копия / обновлённая ссылка), либо исходный item.url.
+            const uri = resolvedUrls[key] ?? item.url;
             return isVideo ? (
               <VideoSlide
-                uri={item.url}
+                key={`${key}_v${imageVersion}`}
+                uri={uri}
                 width={width}
                 height={slideHeight}
-                isActive={index === activeIndex}
+                isActive={isActiveSlide}
                 onError={() => {
-                  void refreshStaleUrl(item);
+                  void handleSlideError(item, "Не удалось загрузить видео");
                 }}
               />
             ) : (
               <ZoomableImage
-                uri={item.url}
+                key={`${key}_v${imageVersion}`}
+                uri={uri}
+                previewUri={isActiveSlide ? current?.previewUrl : undefined}
                 width={width}
                 height={slideHeight}
-                isZoomed={isZoomed && index === activeIndex}
+                isZoomed={isZoomed && isActiveSlide}
                 onZoomChange={handleZoomChange}
-                onError={() => {
-                  void refreshStaleUrl(item);
+                onLoad={() => {
+                  // Успешная загрузка текущего слайда — убираем записанную ошибку.
+                  if (key === currentKey) {
+                    setSlideErrors((prev) => {
+                      const next = { ...prev };
+                      delete next[key];
+                      return next;
+                    });
+                  }
+                }}
+                onError={(message) => {
+                  void handleSlideError(item, message);
                 }}
               />
             );
           }}
         />
       </View>
+
+      {currentError && (
+        <View style={styles.errorOverlay}>
+          <Text style={styles.errorTitle}>Не удалось загрузить оригинал</Text>
+          <Text style={styles.errorMsg}>{currentError}</Text>
+          {current.previewUrl && (
+            <Text style={styles.errorHint}>
+              Показана миниатюра; повторите загрузку оригинала.
+            </Text>
+          )}
+          <Pressable style={styles.errorRetry} onPress={handleRetrySlide}>
+            <Text style={styles.errorRetryText}>Повторить</Text>
+          </Pressable>
+        </View>
+      )}
 
       <View style={[styles.footer, { paddingBottom: 12 + insets.bottom }]}>
         <Text style={styles.meta} numberOfLines={2}>
@@ -1410,6 +1790,58 @@ const styles = StyleSheet.create({
   // высота измеряется через onLayout.
   stage: { flex: 1 },
   media: { width: "100%", height: "100%" },
+  loadingOverlay: {
+    ...StyleSheet.absoluteFill,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  loadingBadge: {
+    position: "absolute",
+    top: 12,
+    alignSelf: "center",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(0, 0, 0, 0.6)",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  loadingText: { color: "#f0f4f8", fontSize: 13, fontWeight: "600" },
+  // Перехват ошибки загрузки оригинала — показан поверх кадра просмотра.
+  errorOverlay: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0, 0, 0, 0.8)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 24,
+    gap: 12,
+  },
+  errorTitle: {
+    color: "#ffb3b3",
+    fontSize: 16,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  errorMsg: {
+    color: "#d5dde6",
+    fontSize: 13,
+    textAlign: "center",
+    lineHeight: 20,
+  },
+  errorHint: {
+    color: "#9ecbff",
+    fontSize: 12,
+    textAlign: "center",
+  },
+  errorRetry: {
+    backgroundColor: "#2d7ff9",
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: "center",
+  },
+  errorRetryText: { color: "#fff", fontWeight: "600", fontSize: 13 },
   footer: {
     backgroundColor: "#12161e",
     paddingHorizontal: 12,

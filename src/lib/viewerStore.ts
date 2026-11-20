@@ -9,6 +9,10 @@ export interface ViewerItem {
   text?: string;
   isLocal?: boolean;
   filePath?: string;
+  /** Локальная копия (file://), если файл уже скачан с облака — приоритетный источник просмотра. */
+  localUri?: string;
+  /** Прямая CDN-ссылка на миниатюру (placeholder во время загрузки оригинала). */
+  previewUrl?: string;
   /** Признак, что локальный файл уже присутствует в облаке. */
   inCloud?: boolean;
   /** Дата изменения файла (сек), для выгрузки прямо из просмотра. */

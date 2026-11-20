@@ -40,6 +40,50 @@ const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
 const albumMutex = createMutex();
 
 /**
+ * Реестр активных загрузок по doc_key: на один документ приходится не более
+ * одного сетевого полёта, даже если «Скачать» нажали повторно, пока предыдущая
+ * загрузка ещё идёт в фоне (после выхода с экрана просмотра).
+ */
+interface DownloadEntry {
+  promise: Promise<"downloaded" | "already">;
+  fraction: number;
+  listeners: Set<(frac: number) => void>;
+}
+const activeDownloads = new Map<string, DownloadEntry>();
+
+/** Идёт ли в данный момент загрузка документа с таким doc_key. */
+export function isDocDownloading(docKey: string): boolean {
+  return Boolean(docKey && activeDownloads.has(docKey));
+}
+
+/**
+ * Подписывается на прогресс активной загрузки по doc_key (если активной
+ * загрузки нет — колбэк не вызывается, отписка — пустая функция).
+ * Возвращает функцию отписки.
+ */
+export function subscribeDocDownload(
+  docKey: string,
+  onProgress: (frac: number) => void,
+  onFinish?: (ok: boolean, errorMessage?: string) => void,
+): () => void {
+  if (!docKey) return () => {};
+  const entry = activeDownloads.get(docKey);
+  if (!entry) return () => {};
+  entry.listeners.add(onProgress);
+  onProgress(entry.fraction);
+  if (onFinish) {
+    entry.promise.then(
+      () => onFinish(true),
+      (error) =>
+        onFinish(false, String((error as Error)?.message ?? error)),
+    );
+  }
+  return () => {
+    entry.listeners.delete(onProgress);
+  };
+}
+
+/**
  * Флаги на время сессии: после первой ошибки соответствующей операции с
  * медиатекой (например, «Media library is corrupted» на MIUI) не повторяем
  * падающие вызовы на каждом файле при пакетном скачивании.
@@ -586,7 +630,7 @@ async function saveMediaToAlbum(
 
 
 
-export async function downloadDocToVkCloud(
+async function runDownloadDocToVkCloud(
   url: string,
   title: string,
   ext?: string,
@@ -597,11 +641,6 @@ export async function downloadDocToVkCloud(
   // Старые записи в SQLite могли сохранить http:// — на Android это
   // блокируется, поэтому нормализуем перед скачиванием (B-15).
   const safeUrl = normalizeVkUrl(url);
-
-  // Уже скачан именно ЭТОТ документ (сравнение по doc_key, а не по имени).
-  if (docKey && (await isDocDownloaded(docKey))) {
-    return "already";
-  }
 
   const cleanExt = (ext || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
   let fileName = await resolveDownloadName(docKey, title, ext);
@@ -764,6 +803,9 @@ export async function downloadDocToVkCloud(
 
     let saved: { assetId: string | null; localUri: string; fileName: string };
     if (isMedia) {
+      // Ещё раз проверяем перед записи в альбом: пока ждали мьютекс, копия
+      // могла успеть скачаться параллельным вызовом (B-02).
+      if (docKey && (await isDocDownloaded(docKey))) return "already";
       saved = await albumMutex.runExclusive(() =>
         saveMediaToAlbum(res.uri, fileName),
       );
@@ -773,6 +815,8 @@ export async function downloadDocToVkCloud(
       // Именно копирование, а не move: tmpDir лежит во внутреннем кэше, а
       // VK_CLOUD_DIR — на внешней памяти, перенос между разделами падает
       // с EXDEV (B-18).
+      // Ещё раз проверяем перед копированием: копия могла появиться параллельно.
+      if (docKey && (await isDocDownloaded(docKey))) return "already";
       if (!(await canWriteToVkCloudDir())) {
         throw new Error(
           Platform.OS === "android" && Number(Platform.Version) >= 30
@@ -840,6 +884,59 @@ export async function downloadDocToVkCloud(
       if (tmpDir.exists) tmpDir.delete();
     } catch {}
   }
+}
+
+/**
+ * Скачивание документа облака с дедупликацией по doc_key: на один документ
+ * один активный сетевой полёт. Повторный вызов пока загрузка идёт
+ * подписывается на уже выполняющийся промис, а не запускает новый.
+ */
+export async function downloadDocToVkCloud(
+  url: string,
+  title: string,
+  ext?: string,
+  options: DownloadDocOptions = {},
+): Promise<"downloaded" | "already"> {
+  const { docKey, onProgress } = options;
+
+  // Уже скачан — отдаём сразу, не создаём новую загрузку.
+  if (docKey && (await isDocDownloaded(docKey))) return "already";
+
+  // Дедупликация: на один doc_key — один активный сетевой полёт.
+  // Повторный вызов подписывается на уже выполняющийся промис.
+  if (docKey) {
+    const existing = activeDownloads.get(docKey);
+    if (existing) {
+      if (onProgress) existing.listeners.add(onProgress);
+      return existing.promise;
+    }
+  }
+
+  const entry: DownloadEntry = {
+    promise: null as unknown as Promise<"downloaded" | "already">,
+    fraction: 0,
+    listeners: new Set(onProgress ? [onProgress] : []),
+  };
+
+  const wrappedProgress = (frac: number) => {
+    entry.fraction = frac;
+    for (const cb of entry.listeners) cb(frac);
+  };
+
+  // Кладем в activeDownloads напрямую результат runDownloadDocToVkCloud
+  // (без обертки в new Promise): при отказе без второго подписчика не
+  // получится Unhandled Promise Rejection — вызывающий код awaitит этот
+  // промис, а .finally гарантирует очистку реестра после любого исхода.
+  const entryPromise = runDownloadDocToVkCloud(url, title, ext, {
+    ...options,
+    onProgress: wrappedProgress,
+  }).finally(() => {
+    if (docKey) activeDownloads.delete(docKey);
+  });
+  entry.promise = entryPromise;
+  if (docKey) activeDownloads.set(docKey, entry);
+
+  return entryPromise;
 }
 
 /** Скачивание документа облака с авто-обновлением протухшей ссылки (B-06). */

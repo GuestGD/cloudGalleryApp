@@ -1,6 +1,7 @@
 import { Ionicons } from "@expo/vector-icons";
 import { FlashList, FlashListRef } from "@shopify/flash-list";
 import { Image } from "expo-image";
+import type { VideoThumbnail } from "expo-video";
 import { useFocusEffect, useRouter } from "expo-router";
 import React, {
   useCallback,
@@ -25,6 +26,10 @@ import {
   ViewInstance,
 } from "react-native";
 import ScrollToTopButton from "../../components/ScrollToTopButton";
+import {
+  generateVideoThumbnailAsync,
+  generateRemoteVideoThumbnailAsync,
+} from "../../lib/videoThumbnail";
 import {
   CloudDoc,
   getCloudDownloads,
@@ -104,13 +109,102 @@ const CloudTile = React.memo(function CloudTile({
   const isPhoto = PHOTO_EXTS.has(ext);
   const isVideo = VIDEO_EXTS.has(ext);
   const [failedUri, setFailedUri] = useState<string | null>(null);
+  // Локально сгенерированный кадр скачанного видео — фоллбэк, когда VK не
+  // отдал картинку-превью (декодируется один раз на URI и кэшируется).
+  const [videoThumbnail, setVideoThumbnail] = useState<VideoThumbnail | null>(
+    null,
+  );
+  // Кадр, декодированный из удалённого URL видео, когда VK не отдал превью и
+  // файл ещё не скачан на устройство. Генерируем только для видимой плитки.
+  const [remoteVideoThumbnail, setRemoteVideoThumbnail] = useState<
+    VideoThumbnail | null
+  >(null);
+  const thumbnailStartedRef = useRef(false);
+  const remoteThumbnailStartedRef = useRef(false);
+  const remoteThumbnailUrlRef = useRef<string>("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // FlashList переиспользует ячейки CloudTile для разных doc_key без
+  // размонтирования — сбрасываем всё состояние и ref-ы предыдущей плитки,
+  // иначе ошибки/превью одного файла утекут на другой при скролле.
+  const prevDocKeyRef = useRef(item.doc_key);
+  useEffect(() => {
+    if (prevDocKeyRef.current === item.doc_key) return;
+    prevDocKeyRef.current = item.doc_key;
+    setFailedUri(null);
+    setVideoThumbnail(null);
+    setRemoteVideoThumbnail(null);
+    thumbnailStartedRef.current = false;
+    remoteThumbnailStartedRef.current = false;
+    remoteThumbnailUrlRef.current = "";
+  }, [item.doc_key]);
 
   const previewUri = normalizeVkUrl(item.preview_url);
   const urlUri = normalizeVkUrl(item.url);
 
-  // Приоритет 1 — preview_url; 2 — локальная копия (нулевой трафик);
-  // 3 — оригинальная ссылка item.url только для фото. item.url никогда не
-  // подставляем для видео и не-медиа документов.
+  // Лениво генерируем кадр скачанного видео, только если нет превью от VK.
+  useEffect(() => {
+    let cancelled = false;
+    if (!isVideo || !localUri || previewUri) {
+      thumbnailStartedRef.current = false;
+      return;
+    }
+    if (thumbnailStartedRef.current) return;
+    thumbnailStartedRef.current = true;
+    void generateVideoThumbnailAsync(localUri).then((thumbnail) => {
+      if (!cancelled && mountedRef.current) setVideoThumbnail(thumbnail);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVideo, localUri, previewUri]);
+
+  // Лениво генерируем кадр из удалённого URL видео, только для видимой плитки
+  // и только если нет ни превью от VK, ни локальной копии. Декодирование
+  // сериализовано в модуле videoThumbnail (один декодер одновременно), а
+  // результат кэшируется в памяти по URL, поэтому повторный скролл не дёргает
+  // сеть заново.
+  useEffect(() => {
+    let cancelled = false;
+    if (!urlUri) return;
+    if (!isVideo || previewUri || localUri) {
+      remoteThumbnailStartedRef.current = false;
+      return;
+    }
+    if (
+      remoteThumbnailUrlRef.current === urlUri &&
+      remoteThumbnailStartedRef.current
+    ) {
+      return;
+    }
+    remoteThumbnailUrlRef.current = urlUri;
+    remoteThumbnailStartedRef.current = true;
+    void generateRemoteVideoThumbnailAsync(urlUri).then((thumbnail) => {
+      if (cancelled || !mountedRef.current) return;
+      if (thumbnail) {
+        setRemoteVideoThumbnail(thumbnail);
+      } else if (item.msg_id && item.doc_key) {
+        // Кадр не получился (в т. ч. протухшая ссылка) — один раз пробуем
+        // обновить URL через VK; защита от бесконечного цикла — в экране.
+        onPreviewError?.(item);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVideo, previewUri, localUri, urlUri, item, item.msg_id, item.doc_key, onPreviewError]);
+
+  // Приоритет 1 — preview_url (в т. ч. превью видео от VK); 2 — локальная
+  // копия фото (нулевой трафик); 3 — item.url только для фото, никогда для
+  // видео и не-медиа документов. Для видео без preview_url используется
+  // локально сгенерированный кадр.
   let sourceUri = "";
   let isUrlFallback = false;
 
@@ -123,6 +217,10 @@ const CloudTile = React.memo(function CloudTile({
     isUrlFallback = true;
   }
 
+  const imageSource: { uri: string } | VideoThumbnail | null = sourceUri
+    ? { uri: sourceUri }
+    : videoThumbnail ?? remoteVideoThumbnail ?? null;
+
   return (
     <Pressable
       style={{ width: itemSize, height: itemSize, padding: 1.5 }}
@@ -130,9 +228,9 @@ const CloudTile = React.memo(function CloudTile({
       onLongPress={onLongPress}
     >
       <View style={[styles.tile, isSelected && styles.tileSelected]}>
-        {sourceUri ? (
+        {imageSource ? (
           <Image
-            source={{ uri: sourceUri }}
+            source={imageSource}
             recyclingKey={item.doc_key}
             cachePolicy="memory-disk"
             transition={120}
@@ -141,8 +239,10 @@ const CloudTile = React.memo(function CloudTile({
             priority={isUrlFallback ? ("low" as const) : undefined}
             allowDownscaling={isUrlFallback}
             onError={() => {
-              setFailedUri(sourceUri);
-              onPreviewError?.(item);
+              if (sourceUri) {
+                setFailedUri(sourceUri);
+                onPreviewError?.(item);
+              }
             }}
           />
         ) : (
@@ -187,7 +287,7 @@ const CloudTile = React.memo(function CloudTile({
 
 export default function CloudScreen() {
   const router = useRouter();
-  const { width, height } = useWindowDimensions();
+  const { width } = useWindowDimensions();
   const itemSize = Math.floor((width - 8) / 3);
 
   const [docs, setDocs] = useState<CloudDoc[]>([]);
@@ -686,19 +786,16 @@ export default function CloudScreen() {
     const btn = sortBtnRef.current;
     if (btn) {
       btn.measureInWindow((x, y, w, h) => {
-        const right = Math.max(8, width - (x + w));
-        const top = Math.min(
-          Math.max(8, y + h + 6),
-          Math.max(8, height - 340),
-        );
-        setSortAnchor({ top, right });
+        // Геометрия кнопки уходит в SortMenuModal, там clamping от краёв экрана.
+        setSortAnchor({ buttonRect: { x, y, w, h } });
         setSortMenuOpen(true);
       });
       return;
     }
-    setSortAnchor({ top: 96, right: 12 });
+    // Fallback: привязка к верхней панели, clamping — внутри модалки.
+    setSortAnchor({ buttonRect: { x: 0, y: 96, w: 0, h: 0 } });
     setSortMenuOpen(true);
-  }, [height, width]);
+  }, []);
 
   const handleChangeSort = useCallback(
     (field: SortField, dir: SortDirection) => {
@@ -762,6 +859,10 @@ export default function CloudScreen() {
           msgId: d.msg_id,
           docKey: d.doc_key,
           text: d.text,
+          // Локальная копия (file://) — приоритетный источник просмотра;
+          // preview_url — placeholder во время загрузки оригинала.
+          localUri: downloadedUris.get(d.doc_key) ?? undefined,
+          previewUrl: d.preview_url,
           // Размеры для «Свойств» без скачивания оригинала (P-09).
           width: d.width,
           height: d.height,
@@ -770,7 +871,7 @@ export default function CloudScreen() {
       );
       router.push("/viewer");
     },
-    [docs, router],
+    [docs, router, downloadedUris],
   );
 
   const handleStopBatch = async () => {
@@ -986,7 +1087,7 @@ export default function CloudScreen() {
             setSelectMode(true);
             toggleKey(item.doc_key);
           }}
-          onPreviewError={() => schedulePreviewRefresh(item)}
+          onPreviewError={schedulePreviewRefresh}
         />
       );
     },
