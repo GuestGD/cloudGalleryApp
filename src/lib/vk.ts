@@ -406,6 +406,101 @@ export function buildDocMessage(
   return msg;
 }
 
+const failedUploadServers = new Map<string, number>();
+
+function uploadServerLabel(uploadUrl: string): string {
+  try {
+    const url = new URL(uploadUrl);
+    return `${url.host}${url.pathname}`;
+  } catch {
+    return uploadUrl.split("?")[0];
+  }
+}
+
+function isUploadServerBanned(label: string): boolean {
+  const expiresAt = failedUploadServers.get(label);
+  if (expiresAt === undefined) return false;
+  if (Date.now() >= expiresAt) {
+    failedUploadServers.delete(label);
+    return false;
+  }
+  return true;
+}
+
+function banUploadServer(label: string, ttlMs = 60_000): void {
+  failedUploadServers.set(label, Date.now() + ttlMs);
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function getFreshUploadServer(
+  token: string,
+  groupId: string,
+): Promise<{ upload_url: string; serverLabel: string }> {
+  const cleanGroup = groupId.trim().replace(/-/g, "");
+  const params = { group_id: cleanGroup };
+
+  let upSrv = await vkCallWithRetry<{ upload_url: string }>(
+    token,
+    "docs.getWallUploadServer",
+    params,
+  );
+  let serverLabel = uploadServerLabel(upSrv.upload_url);
+
+  let repolls = 0;
+  while (isUploadServerBanned(serverLabel) && repolls < 3) {
+    repolls++;
+    if (__DEV__) {
+      console.log(
+        `[VKUpload] server is banned, re-polling ${repolls}/3 label="${serverLabel}"`,
+      );
+    }
+    await sleep(400);
+    upSrv = await vkCallWithRetry<{ upload_url: string }>(
+      token,
+      "docs.getWallUploadServer",
+      params,
+    );
+    serverLabel = uploadServerLabel(upSrv.upload_url);
+  }
+
+  return { upload_url: upSrv.upload_url, serverLabel };
+}
+
+function isTransientUploadError(
+  err: any,
+  httpStatus: number | null,
+): boolean {
+  if (err instanceof FloodControlError) return false;
+  const msg = String(err?.message ?? err ?? "").toLowerCase();
+  if (msg.includes("flood")) return false;
+
+  if (httpStatus === null) return true;
+  if (httpStatus === 408 || httpStatus === 429 || httpStatus >= 500)
+    return true;
+  if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403 || httpStatus === 413)
+    return false;
+  return false;
+}
+
+class UploadAttemptError extends Error {
+  readonly transient: boolean;
+  readonly serverLabel: string | null;
+  constructor(
+    message: string,
+    transient: boolean,
+    serverLabel: string | null = null,
+  ) {
+    super(message);
+    this.name = "UploadAttemptError";
+    this.transient = transient;
+    this.serverLabel = serverLabel;
+  }
+}
+
+const MAX_UPLOAD_ATTEMPTS = 4;
+const UPLOAD_BACKOFF_MS = [800, 1600, 2500];
+
 export async function uploadFileToDocs(
   token: string,
   groupId: string,
@@ -413,114 +508,207 @@ export async function uploadFileToDocs(
   title: string,
   onProgress?: (fraction: number) => void,
 ): Promise<any> {
-  const cleanGroup = groupId.trim().replace(/-/g, "");
-  const upSrv = await vkCallWithRetry<{ upload_url: string }>(
-    token,
-    "docs.getWallUploadServer",
-    { group_id: cleanGroup },
-  );
+  const startedAt = Date.now();
+  if (__DEV__) {
+    console.log(`[VKUpload] start title="${title}" uri="${fileUri}"`);
+  }
 
-  // Watchdog (S-07): если VK перестал отдавать прогресс и uploadAsync не
-  // завершился за 60 с, загрузка отменяется — иначе UI висит навсегда.
-  let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  let failUpload: ((err: Error) => void) | null = null;
-  let finished = false;
+  let lastErr: any = null;
 
-  const stopWatchdog = () => {
-    if (idleTimer) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-  };
-  const armWatchdog = () => {
-    // Поздний прогресс после завершения/отмены не должен оживлять таймер.
-    if (finished) return;
-    stopWatchdog();
-    idleTimer = setTimeout(() => {
-      idleTimer = null;
-      failUpload?.(
-        new Error("Таймаут загрузки файла в VK Docs: нет прогресса 60 секунд"),
+  for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+    if (__DEV__) {
+      console.log(
+        `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} title="${title}"`,
       );
-    }, UPLOAD_IDLE_TIMEOUT_MS);
-  };
+    }
 
-  const task = LegacyFS.createUploadTask(
-    upSrv.upload_url,
-    fileUri,
-    {
-      httpMethod: "POST",
-      uploadType: LegacyFS.FileSystemUploadType.MULTIPART,
-      fieldName: "file",
-    },
-    (p) => {
-      // Прогресс есть — продлеваем ожидание.
-      armWatchdog();
-      if (onProgress && p.totalBytesExpectedToSend > 0) {
-        onProgress(Math.min(1, p.totalBytesSent / p.totalBytesExpectedToSend));
+    try {
+
+      const { upload_url, serverLabel } = await getFreshUploadServer(
+        token,
+        groupId,
+      );
+
+      if (__DEV__) {
+        console.log(
+          `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} server="${serverLabel}" title="${title}" t=${Date.now() - startedAt}ms`,
+        );
       }
-    },
-  );
 
-  const uploadOnce = () =>
-    new Promise<Awaited<ReturnType<typeof task.uploadAsync>>>((resolve, reject) => {
-      let done = false;
-      failUpload = (err: Error) => {
-        if (done) return;
-        done = true;
+      // Watchdog (S-07): если VK перестал отдавать прогресс и uploadAsync не
+      // завершился за 60 с, загрузка отменяется — иначе UI висит навсегда.
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      let failUpload: ((err: Error) => void) | null = null;
+      let finished = false;
+
+      const stopWatchdog = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
+      const armWatchdog = () => {
+        // Поздний прогресс после завершения/отмены не должен оживлять таймер.
+        if (finished) return;
+        stopWatchdog();
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          failUpload?.(
+            new Error("Таймаут загрузки файла в VK Docs: нет прогресса 60 секунд"),
+          );
+        }, UPLOAD_IDLE_TIMEOUT_MS);
+      };
+
+      let loggedTotalBytes = false;
+      const task = LegacyFS.createUploadTask(
+        upload_url,
+        fileUri,
+        {
+          httpMethod: "POST",
+          uploadType: LegacyFS.FileSystemUploadType.MULTIPART,
+          fieldName: "file",
+        },
+        (p) => {
+          armWatchdog();
+          if (__DEV__ && !loggedTotalBytes && p.totalBytesExpectedToSend > 0) {
+            loggedTotalBytes = true;
+            console.log(
+              `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} progress title="${title}" server="${serverLabel}" totalBytesExpectedToSend=${p.totalBytesExpectedToSend} t=${Date.now() - startedAt}ms`,
+            );
+          }
+          if (onProgress && p.totalBytesExpectedToSend > 0) {
+            onProgress(Math.min(1, p.totalBytesSent / p.totalBytesExpectedToSend));
+          }
+        },
+      );
+
+      const uploadOnce = () =>
+        new Promise<Awaited<ReturnType<typeof task.uploadAsync>>>(
+          (resolve, reject) => {
+            let done = false;
+            failUpload = (err: Error) => {
+              if (done) return;
+              done = true;
+              finished = true;
+              stopWatchdog();
+              task.cancelAsync().catch(() => {});
+              reject(err);
+            };
+            task.uploadAsync().then(
+              (res) => {
+                if (done) return;
+                done = true;
+                finished = true;
+                stopWatchdog();
+                resolve(res);
+              },
+              (err) => {
+                if (done) return;
+                done = true;
+                finished = true;
+                stopWatchdog();
+                reject(err);
+              },
+            );
+          },
+        );
+
+      armWatchdog();
+      let uploadRes: Awaited<ReturnType<typeof task.uploadAsync>>;
+      try {
+        uploadRes = await uploadOnce();
+      } catch (err) {
+        if (__DEV__) {
+          console.warn(
+            `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} uploadTask error title="${title}" server="${serverLabel}" t=${Date.now() - startedAt}ms`,
+            err,
+          );
+        }
+        throw new UploadAttemptError(
+          err instanceof Error ? err.message : String(err),
+          true,
+          serverLabel,
+        );
+      } finally {
         finished = true;
         stopWatchdog();
-        task.cancelAsync().catch(() => {});
-        reject(err);
-      };
-      task.uploadAsync().then(
-        (res) => {
-          if (done) return;
-          done = true;
-          finished = true;
-          stopWatchdog();
-          resolve(res);
-        },
-        (err) => {
-          if (done) return;
-          done = true;
-          finished = true;
-          stopWatchdog();
-          reject(err);
-        },
-      );
-    });
+        failUpload = null;
+      }
 
-  let uploadRes: Awaited<ReturnType<typeof task.uploadAsync>>;
-  armWatchdog();
-  try {
-    uploadRes = await uploadOnce();
-  } finally {
-    finished = true;
-    stopWatchdog();
-    failUpload = null;
-  }
-  if (!uploadRes || uploadRes.status < 200 || uploadRes.status >= 300) {
-    throw new Error(
-      `Ошибка загрузки файла (HTTP ${uploadRes?.status ?? "unknown"})`,
-    );
+      if (__DEV__) {
+        console.log(
+          `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} response title="${title}" server="${serverLabel}" status=${uploadRes?.status} t=${Date.now() - startedAt}ms body=${String(uploadRes?.body ?? "").slice(0, 300)}`,
+        );
+      }
+
+      if (!uploadRes || uploadRes.status < 200 || uploadRes.status >= 300) {
+        const status = uploadRes?.status ?? null;
+        throw new UploadAttemptError(
+          `Ошибка загрузки файла (HTTP ${status ?? "unknown"})`,
+          isTransientUploadError(undefined, status),
+          serverLabel,
+        );
+      }
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(uploadRes.body);
+      } catch {
+        throw new UploadAttemptError(
+          `ВК вернул не JSON: ${uploadRes.body.slice(0, 160)}`,
+          true,
+          serverLabel,
+        );
+      }
+
+      if (!parsed?.file) {
+        const errMsg = JSON.stringify(parsed).slice(0, 300);
+        const low = errMsg.toLowerCase();
+        const isNoFile =
+          low.includes("no_file_no_tmp_dir") || low.includes("no_file");
+        const isFormatOrSize =
+          /size|лимит|format|расшир|extension|unsupported|too large|тип|mime/i.test(
+            errMsg,
+          );
+        // Ошибка аплоад-ноды до docs.save — ретраим, если это не явная
+        // ошибка формата/лимита размера файла.
+        throw new UploadAttemptError(
+          `upload error: ${errMsg}`,
+          isNoFile || !isFormatOrSize,
+          serverLabel,
+        );
+      }
+
+      const saved = await vkCallWithRetry<{ doc: any }>(token, "docs.save", {
+        file: parsed.file,
+        title,
+      });
+      if (__DEV__) {
+        console.log(
+          `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} saved title="${title}" doc=doc${saved?.doc?.owner_id}_${saved?.doc?.id} total=${Date.now() - startedAt}ms`,
+        );
+      }
+      return saved.doc;
+    } catch (err: any) {
+      if (err?.transient && err.serverLabel) {
+        banUploadServer(err.serverLabel, 60_000);
+      }
+      lastErr = err;
+      if (__DEV__) {
+        console.warn(
+          `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} failed title="${title}" t=${Date.now() - startedAt}ms`,
+          err,
+        );
+      }
+      if (!err?.transient || attempt === MAX_UPLOAD_ATTEMPTS) {
+        throw err;
+      }
+      onProgress?.(0);
+      await sleep(UPLOAD_BACKOFF_MS[attempt - 1] ?? 2500);
+    }
   }
 
-  let parsed: any;
-  try {
-    parsed = JSON.parse(uploadRes.body);
-  } catch {
-    throw new Error(`ВК вернул не JSON: ${uploadRes.body.slice(0, 160)}`);
-  }
-
-  if (!parsed?.file) {
-    throw new Error(`upload error: ${JSON.stringify(parsed).slice(0, 180)}`);
-  }
-
-  const saved = await vkCallWithRetry<{ doc: any }>(token, "docs.save", {
-    file: parsed.file,
-    title,
-  });
-  return saved.doc;
+  throw lastErr;
 }
 
 export async function sendDocMessage(
