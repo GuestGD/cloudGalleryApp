@@ -158,7 +158,7 @@ async function downloadImageToViewerCache(
     const safeName =
       getSafeDownloadName(title, extFromName(title)) ||
       `viewer_${Date.now()}`;
-    const fileName = docKey ? `${safeName}_${docKey}` : safeName;
+    const fileName = docKey ? `${docKey}_${safeName}` : safeName;
     const dest = new File(VIEWER_TMP_DIR, fileName);
     try {
       if (dest.exists) dest.delete();
@@ -289,18 +289,29 @@ function ZoomableImage({
   height,
   isZoomed,
   onZoomChange,
-  onError,
-  onLoad,
+  isActiveSlide = false,
+  initiallyLoaded = false,
+  slideKey,
+  item,
+  onSlideLoad,
+  onSlideError,
 }: {
   uri: string;
-  /** Превью/миниатюра: показывается вместо чёного экрана во время загрузки оригинала. */
+  /** Превью/миниатюра: показывается вместо чёрного экрана во время загрузки оригинала. */
   previewUri?: string;
   width: number;
   height: number;
   isZoomed: boolean;
   onZoomChange: (zoomed: boolean) => void;
-  onError?: (message: string) => void;
-  onLoad?: () => void;
+  /** Активный слайд в FlatList — получает приоритет загрузки/декодирования. */
+  isActiveSlide?: boolean;
+  /** Превью уже завершило загрузку в этой сессии просмотра — плашку не показываем. */
+  initiallyLoaded?: boolean;
+  /** Ключ слайда (docKey ?? url) — передаётся в колбэки загрузки/ошибки. */
+  slideKey?: string;
+  item?: ViewerItem;
+  onSlideLoad?: (key: string) => void;
+  onSlideError?: (item: ViewerItem, message: string) => void;
 }) {
   const scale = useSharedValue(1);
   const savedScale = useSharedValue(1);
@@ -308,37 +319,50 @@ function ZoomableImage({
   const ty = useSharedValue(0);
   const savedTx = useSharedValue(0);
   const savedTy = useSharedValue(0);
-  const [loading, setLoading] = useState(uri.startsWith("file://") ? false : true);
+  const isFile = uri.startsWith("file://");
+  const [loading, setLoading] = useState(!isFile && !initiallyLoaded);
   const [error, setError] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(initiallyLoaded);
+  // Реальный прогресс скачивания оригинала (onProgress expo-image).
+  const [progress, setProgress] = useState<{ loaded: number; total: number } | null>(null);
+  // Миниатюра не загрузилась (чёрный экран) — показывать центральный спиннер вместо плашки.
+  const [previewError, setPreviewError] = useState(false);
+  // URI последнего успешно загруженного оригинала этого слайда — зеркало
+  // loadedUriRef, безопасное для чтения при рендере (refs в рендере читать нельзя).
+  const [resolvedLoadedUri, setResolvedLoadedUri] = useState<string | null>(null);
   const mountedRef = useRef(true);
   // URI, который уже успешно загрузился (onLoad сработал) — чтобы не
   // перетирать loading в true при повторном входе в эффект по тому же uri
   // (экпо-image может не вызвать onLoad повторно для памяти/диска).
   const loadedUriRef = useRef<string | null>(null);
+  // Время срабатывания onLoadStart — для __DEV__-логов с метками мс.
+  const loadStartTimeRef = useRef<number>(0);
 
-  // source/placeholder мемоизированы по uri/previewUri: иначе expo-image
-  // получает новые inline-объекты на каждый рендер и перезапускает загрузку.
   const source = useMemo(() => ({ uri }), [uri]);
-  const placeholder = useMemo(
+  const previewSource = useMemo(
     () => (previewUri ? { uri: previewUri } : undefined),
     [previewUri],
   );
+  const mediaStyle = useMemo(() => ({ width, height }), [width, height]);
+  const previewStyle = useMemo(
+    () => ({ position: "absolute" as const, width, height }),
+    [width, height],
+  );
 
-  // При смене URI сбрасываем ошибку и начинаем загрузку заново: сетевые URI
-  // грузятся (спиннер показывается), file:// считаются сразу доступными.
   useEffect(() => {
     mountedRef.current = true;
     const isFile = uri.startsWith("file://");
-    // Кэшированный uri, который уже прогрузился — не сбрасываем loading в
-    // true: expo-image может не вызвать onLoad повторно для памяти/диска,
-    // и спиннер зависнет навсегда.
     if (!isFile && loadedUriRef.current === uri) return;
     setError(null);
-    setLoading(!isFile);
+    setLoaded(initiallyLoaded);
+    setLoading(!isFile && !initiallyLoaded);
+    loadStartTimeRef.current = 0;
+    setProgress(null);
+    setPreviewError(false);
     return () => {
       mountedRef.current = false;
     };
-  }, [uri]);
+  }, [uri, initiallyLoaded]);
 
   const clampPan = (val: number, maxVal: number) => {
     "worklet";
@@ -436,13 +460,54 @@ function ZoomableImage({
     ],
   }));
 
+  const handleLoadStart = useCallback(() => {
+    // Уже загруженный/кешированный URI — не сбрасываем загрузку и не
+    // показываем спиннер: expo-image может не вызвать onLoad повторно
+    // для памяти/диска, и плашка зависнет навсегда.
+    if (loadedUriRef.current === uri || initiallyLoaded) return;
+    setError(null);
+    loadStartTimeRef.current = Date.now();
+    setProgress(null);
+    setPreviewError(false);
+    setLoading(true);
+    if (__DEV__) {
+      console.log(`[ViewerImage] start uri=${uri} t=0ms ${width}x${height}`);
+    }
+  }, [uri, initiallyLoaded, width, height, setError, setLoading, setProgress, setPreviewError]);
+
+  const handleProgress = useCallback(
+    (e: any) => {
+      const ne = e.nativeEvent ?? e;
+      const loaded = Number(ne.loadedBytes ?? 0);
+      const total = Number(ne.totalBytes ?? 0);
+      setProgress({ loaded, total });
+      if (__DEV__) {
+        const t = Date.now() - loadStartTimeRef.current;
+        const pct = total ? Math.round((loaded / total) * 100) : -1;
+        console.log(
+          `[ViewerImage] progress uri=${uri} t=${t}ms ${loaded}/${total}${total ? ` (${pct}%)` : ""}`,
+        );
+      }
+    },
+    [uri, setProgress],
+  );
+
   const handleLoad = useCallback(() => {
     if (!mountedRef.current) return;
     loadedUriRef.current = uri;
+    setResolvedLoadedUri(uri);
+    setLoaded(true);
     setLoading(false);
     setError(null);
-    onLoad?.();
-  }, [onLoad, setLoading, setError, uri]);
+    setProgress(null);
+    if (__DEV__) {
+      const t = Date.now() - loadStartTimeRef.current;
+      console.log(`[ViewerImage] load uri=${uri} t=${t}ms ${width}x${height}`);
+    }
+    if (slideKey) {
+      onSlideLoad?.(slideKey);
+    }
+  }, [onSlideLoad, slideKey, uri, setLoaded, setLoading, setError, setResolvedLoadedUri, width, height, setProgress]);
 
   const handleError = useCallback(
     (e: any) => {
@@ -450,39 +515,81 @@ function ZoomableImage({
       const message = (e as { error?: string })?.error ?? "Не удалось загрузить изображение";
       setError(message);
       setLoading(false);
-      onError?.(message);
+      setProgress(null);
+      if (__DEV__) {
+        const t = Date.now() - loadStartTimeRef.current;
+        console.log(`[ViewerImage] error uri=${uri} t=${t}ms ${message}`);
+      }
+      if (item) onSlideError?.(item, message);
     },
-    [onError, setLoading, setError],
+    [item, onSlideError, setError, setLoading, uri, setProgress],
   );
+
+  const handleLoadEnd = useCallback(() => {
+    if (!mountedRef.current) return;
+    setLoading(false);
+    if (__DEV__) {
+      const t = Date.now() - loadStartTimeRef.current;
+      console.log(`[ViewerImage] loadEnd uri=${uri} t=${t}ms`);
+    }
+  }, [setLoading, uri]);
+
+  const handlePreviewError = useCallback(() => {
+    setPreviewError(true);
+    if (__DEV__) {
+      console.log(`[ViewerImage] previewError previewUri=${previewUri}`);
+    }
+  }, [previewUri, setPreviewError]);
   
   return (
     <GestureDetector gesture={composed}>
       <Animated.View style={[{ width, height }, styles.center, animStyle]}>
-        <Image
-          source={source}
-          placeholder={placeholder}
-          placeholderContentFit="contain"
-          cachePolicy="memory-disk"
-          transition={120}
-          style={styles.media}
-          contentFit="contain"
-          onLoadStart={() => {
-            setError(null);
-            setLoading(true);
-          }}
-          onLoad={handleLoad}
-          onError={handleError}
-        />
+        {/* Фоновое превью: пока оригинал не загружен, мгновенно берётся из
+            кэша expo-image (ту же миниатюру уже загрузил CloudTile). */}
+        {previewSource && !loaded && (
+          <Image
+            source={previewSource}
+            cachePolicy="memory-disk"
+            contentFit="contain"
+            transition={0}
+            style={previewStyle}
+            onError={handlePreviewError}
+          />
+        )}
+        {/* Оригинал грузим только для активного слайда (или уже
+            загруженного): соседние слайды FlatList не тянут по сети
+            тяжёлые оригиналы и не декодируют их одновременно. */}
+        {(isActiveSlide || loaded) && (
+          <Image
+            source={source}
+            cachePolicy={isFile ? "none" : "memory-disk"}
+            priority={isActiveSlide ? "high" : "low"}
+            transition={120}
+            style={mediaStyle}
+            contentFit="contain"
+            allowDownscaling={true}
+            onLoadStart={handleLoadStart}
+            onProgress={handleProgress}
+            onLoad={handleLoad}
+            onLoadEnd={handleLoadEnd}
+            onError={handleError}
+          />
+        )}
         {/* Индикатор загрузки — абсолютный оверлей вне зоны анимации зума;
             никогда не заходит под нижнюю панель (footer). */}
-        {loading && !error && (
+        {loading &&
+          !error &&
+          (isActiveSlide || loaded) &&
+          !(initiallyLoaded || (isFile && resolvedLoadedUri === uri)) && (
           <View style={styles.loadingOverlay} pointerEvents="none">
-            {previewUri ? (
-              // Миниатюра уже видна пользователю — компактная плашка
-              // «докачиваем оригинал» в видимой верхней части области.
+            {previewUri && !previewError ? (
               <View style={styles.loadingBadge}>
                 <ActivityIndicator size="small" color="#f0f4f8" />
-                <Text style={styles.loadingText}>Загрузка оригинала…</Text>
+                <Text style={styles.loadingText}>
+                  {progress && progress.total
+                    ? `Загрузка фото: ${Math.round((progress.loaded / progress.total) * 100)}%`
+                    : "Загрузка фото…"}
+                </Text>
               </View>
             ) : (
               // Нет превью — экран чёрный, спиннер ровно по центру области просмотра.
@@ -504,22 +611,28 @@ function ActiveVideoSlide({
   uri,
   width,
   height,
-  onError,
+  item,
+  onSlideError,
 }: {
   uri: string;
   width: number;
   height: number;
-  onError?: () => void;
+  item?: ViewerItem;
+  onSlideError?: (item: ViewerItem, message: string) => void;
 }) {
   const player = useVideoPlayer(uri, (p) => {
     p.loop = false;
     p.play();
   });
 
+  const onPlayerError = useCallback(() => {
+    if (item) onSlideError?.(item, "Не удалось загрузить видео");
+  }, [item, onSlideError]);
+
   // Протухшая ссылка VK проявляется как status === 'error': один раз
   // пробуем обновить её в родительском экране.
   useEventListener(player, "statusChange", ({ status }) => {
-    if (status === "error") onError?.();
+    if (status === "error") onPlayerError();
   });
 
   return (
@@ -539,13 +652,18 @@ function VideoSlide({
   width,
   height,
   isActive,
-  onError,
+  slideKey,
+  item,
+  onSlideError,
 }: {
   uri: string;
   width: number;
   height: number;
   isActive: boolean;
-  onError?: () => void;
+  /** Ключ слайда (docKey ?? url) — передаётся в колбэк ошибки. */
+  slideKey?: string;
+  item?: ViewerItem;
+  onSlideError?: (item: ViewerItem, message: string) => void;
 }) {
   if (!isActive) {
     return (
@@ -560,7 +678,8 @@ function VideoSlide({
       uri={uri}
       width={width}
       height={height}
-      onError={onError}
+      item={item}
+      onSlideError={onSlideError}
     />
   );
 }
@@ -580,9 +699,6 @@ export default function ViewerScreen() {
     },
     [stageHeight],
   );
-
-  const slideHeight =
-    stageHeight ?? Math.max(240, height - 185 - insets.bottom);
 
   const session = useMemo(() => getViewerSession(), []);
   const [items, setItems] = useState<ViewerItem[]>(session.items);
@@ -609,6 +725,10 @@ export default function ViewerScreen() {
   // с текущим слайдом (пользователь мог листать, пока меню открыто).
   const menuItemRef = useRef<ViewerItem | null>(null);
   const moreBtnRef = useRef<ViewInstance | null>(null);
+  // URI, которые уже успешно загрузили onLoad в текущей сессии просмотра —
+  // для них не показываем плашку «Зарзагрузка оригала…» и не сбрасываем
+  // загрузку при повторном попадании на слайд. Очищается при закрытии экрана.
+  const loadedUrisRef = useRef<Set<string>>(new Set());
 
   const current = items[activeIndex];
   const showTopBar = Boolean(current && (current.isLocal || !!current.msgId));
@@ -627,9 +747,10 @@ export default function ViewerScreen() {
   const [slideErrors, setSlideErrors] = useState<Record<string, string>>({});
   // doc_key, для которых уже один раз пытались refreshStaleUrl (защита от цикла).
   const retriedKeysRef = useRef<Set<string>>(new Set());
-  // Инкремент пересобирает ZoomableImage/ActiveVideoSlide — форсирует
-  // повторную загрузку после «Повторить» или обновления ссылки.
-  const [imageVersion, setImageVersion] = useState(0);
+  // Инкремент по ключу слайда пересобирает только ZoomableImage/
+  // ActiveVideoSlide этого слайда — форсирует повторную загрузку после
+  // «Повторить» или обновления ссылки, не перемонтируя соседние.
+  const [slideVersions, setSlideVersions] = useState<Record<string, number>>({});
 
   useEffect(() => {
     itemsRef.current = items;
@@ -692,7 +813,7 @@ export default function ViewerScreen() {
       }
       if (current.isLocal || !current.docKey) {
         if (!cancelled) {
-          setResolvedUrls((prev) => ({ ...prev, [currentKey]: current.url }));
+          setResolvedIfChanged(current.url);
           setIsDownloaded(false);
           setDownloading(false);
           setDownloadPct(0);
@@ -711,15 +832,24 @@ export default function ViewerScreen() {
       // Локальная копия (file://) приоритетнее временной ссылки VK, которая
       // может протухнуть или выдавать редирект/ошибку в expo-image.
       const local = current.localUri;
+      const target = downloaded && local ? local : current.url;
       if (!cancelled) {
-        setResolvedUrls((prev) => ({
-          ...prev,
-          [currentKey]: downloaded && local ? local : current.url,
-        }));
+        setResolvedIfChanged(target);
         setIsDownloaded(downloaded);
         setDownloading(downloading);
         if (!downloaded && !downloading) setDownloadPct(0);
       }
+    };
+
+    // Не перезаписываем resolvedUrls, если целевой URI уже совпадает с
+    // текущим (или ничего не было и цель — исходный item.url): иначе при
+    // открытии локального файла происходит лишний ререндер всего FlatList.
+    const setResolvedIfChanged = (target: string) => {
+      const prev = resolvedUrlsRef.current;
+      if (prev[currentKey] === target || (!prev[currentKey] && target === current.url)) {
+        return;
+      }
+      setResolvedUrls((prev) => ({ ...prev, [currentKey]: target }));
     };
 
     // Проверка асинхронная, поэтому setState не вызывается синхронно в эффекте.
@@ -798,9 +928,37 @@ export default function ViewerScreen() {
     };
   }, []);
 
+  // Очищаем набор загруженных URI при закрытии экрана — новая сессия
+  // просмотра начинается с чистого кэша.
+  useEffect(() => {
+    const loadedUris = loadedUrisRef.current;
+    return () => {
+      loadedUris.clear();
+    };
+  }, []);
+
   const handleZoomChange = useCallback((zoomed: boolean) => {
     setIsZoomed(zoomed);
   }, []);
+
+  /**
+   * Успешная загрузка слайда: запоминаем URI в наборе загруженных этой
+   * сессией (чтобы не показывать плашку «Зарзагрузка оригала…» при
+   * повторном попадании на слайд) и снимаем ошибку текущего слайда.
+   */
+  const handleSlideLoad = useCallback((key: string) => {
+    const item = itemsRef.current.find((it) => (it.docKey ?? it.url) === key);
+    const loadedUri = resolvedUrlsRef.current[key] ?? item?.url;
+    if (loadedUri) loadedUrisRef.current.add(loadedUri);
+    if (key === currentKey) {
+      setSlideErrors((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }, [currentKey]);
 
   /**
    * Ошибка загрузки слайда: запоминает по ключа слайда, один раз пробует
@@ -828,7 +986,7 @@ export default function ViewerScreen() {
         if (!mountedRef.current) return;
         if (fresh) {
           setResolvedUrls((prev) => ({ ...prev, [key]: fresh }));
-          setImageVersion((v) => v + 1);
+          setSlideVersions((v) => ({ ...v, [key]: (v[key] ?? 0) + 1 }));
           return; // ждём повторной загрузки уже по свежей ссылке
         }
       }
@@ -846,7 +1004,7 @@ export default function ViewerScreen() {
         if (!mountedRef.current) return;
         if (cached) {
           setResolvedUrls((prev) => ({ ...prev, [key]: cached }));
-          setImageVersion((v) => v + 1);
+          setSlideVersions((v) => ({ ...v, [key]: (v[key] ?? 0) + 1 }));
           return;
         }
       }
@@ -861,13 +1019,19 @@ export default function ViewerScreen() {
   const handleRetrySlide = useCallback(async () => {
     if (!current) return;
     const key = currentKey;
-    retriedKeysRef.current.delete(key); // разрешить повторную попытку refresh
+    const lastErr = slideErrors[key] ?? "Повторная загрузка";
+    retriedKeysRef.current.delete(key);
     setSlideErrors((prev) => {
+      if (!(key in prev)) return prev;
       const next = { ...prev };
       delete next[key];
       return next;
     });
-    await handleSlideError(current, slideErrors[key] ?? "Повторная загрузка");
+    if (current.isLocal) {
+      setSlideVersions((v) => ({ ...v, [key]: (v[key] ?? 0) + 1 }));
+      return;
+    }
+    await handleSlideError(current, lastErr);
   }, [current, currentKey, slideErrors, handleSlideError]);
 
   // Прямой объект options (не функция): иначе Expo Router ругается на
@@ -1488,81 +1652,81 @@ export default function ViewerScreen() {
       )}
 
       <View style={styles.stage} onLayout={onStageLayout}>
-        <FlatList
-          style={{ height: slideHeight }}
-          data={items}
-          horizontal
-          pagingEnabled
-          scrollEnabled={!isZoomed && !uploading}
-          showsHorizontalScrollIndicator={false}
-          initialScrollIndex={session.initialIndex}
-          initialNumToRender={1}
-          maxToRenderPerBatch={2}
-          windowSize={3}
-          extraData={resolvedUrls}
-          keyExtractor={(item) =>
-            item.docKey
-              ? item.docKey
-              : item.stableKey
-                ? item.stableKey
-                : `${item.msgId ?? "local"}_${item.url}`
-          }
-          getItemLayout={(_, index) => ({
-            length: width,
-            offset: width * index,
-            index,
-          })}
-          onMomentumScrollEnd={(e) => {
-            const idx = Math.round(e.nativeEvent.contentOffset.x / width);
-            if (idx >= 0 && idx < items.length) {
-              setIsZoomed(false);
-              setActiveIndex(idx);
+        {stageHeight !== null && (
+          <FlatList
+            style={{ height: stageHeight }}
+            data={items}
+            horizontal
+            pagingEnabled
+            scrollEnabled={!isZoomed && !uploading}
+            showsHorizontalScrollIndicator={false}
+            removeClippedSubviews={false}
+            initialScrollIndex={session.initialIndex}
+            initialNumToRender={1}
+            maxToRenderPerBatch={2}
+            windowSize={3}
+            extraData={resolvedUrls}
+            keyExtractor={(item) =>
+              item.docKey
+                ? item.docKey
+                : item.stableKey
+                  ? item.stableKey
+                  : `${item.msgId ?? "local"}_${item.url}`
             }
-          }}
-          renderItem={({ item, index }) => {
-            const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
-            const isActiveSlide = index === activeIndex;
-            const key = item.docKey ?? item.url;
-            // Каждый слайд грузит свой актуальный uri: разрешённый источник
-            // (локальная копия / обновлённая ссылка), либо исходный item.url.
-            const uri = resolvedUrls[key] ?? item.url;
-            return isVideo ? (
-              <VideoSlide
-                key={`${key}_v${imageVersion}`}
-                uri={uri}
-                width={width}
-                height={slideHeight}
-                isActive={isActiveSlide}
-                onError={() => {
-                  void handleSlideError(item, "Не удалось загрузить видео");
-                }}
-              />
-            ) : (
-              <ZoomableImage
-                key={`${key}_v${imageVersion}`}
-                uri={uri}
-                previewUri={isActiveSlide ? current?.previewUrl : undefined}
-                width={width}
-                height={slideHeight}
-                isZoomed={isZoomed && isActiveSlide}
-                onZoomChange={handleZoomChange}
-                onLoad={() => {
-                  // Успешная загрузка текущего слайда — убираем записанную ошибку.
-                  if (key === currentKey) {
-                    setSlideErrors((prev) => {
-                      const next = { ...prev };
-                      delete next[key];
-                      return next;
-                    });
-                  }
-                }}
-                onError={(message) => {
-                  void handleSlideError(item, message);
-                }}
-              />
-            );
-          }}
-        />
+            getItemLayout={(_, index) => ({
+              length: width,
+              offset: width * index,
+              index,
+            })}
+            onMomentumScrollEnd={(e) => {
+              const idx = Math.round(e.nativeEvent.contentOffset.x / width);
+              if (idx >= 0 && idx < items.length) {
+                setIsZoomed(false);
+                setActiveIndex(idx);
+              }
+            }}
+            renderItem={({ item, index }) => {
+              const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
+              const isActiveSlide = index === activeIndex;
+              const key = item.docKey ?? item.url;
+              // Каждый слайд грузит свой актуальный uri: разрешённый источник
+              // (локальная копия / обновлённая ссылка), либо исходный item.url.
+              const uri = resolvedUrls[key] ?? item.url;
+              const slideVersion = slideVersions[key] ?? 0;
+              return isVideo ? (
+                <VideoSlide
+                  key={`${key}_v${slideVersion}`}
+                  slideKey={key}
+                  item={item}
+                  uri={uri}
+                  width={width}
+                  height={stageHeight}
+                  isActive={isActiveSlide}
+                  onSlideError={handleSlideError}
+                />
+              ) : (
+                <ZoomableImage
+                  key={`${key}_v${slideVersion}`}
+                  slideKey={key}
+                  item={item}
+                  uri={uri}
+                  // previewUri всегда стабилен для слайда — не переключаемся
+                  // между undefined и строкой при свайпе, иначе expo-image
+                  // перезапускает загрузку оригинала.
+                  previewUri={item.previewUrl}
+                  width={width}
+                  height={stageHeight}
+                  isActiveSlide={isActiveSlide}
+                  initiallyLoaded={loadedUrisRef.current.has(uri)}
+                  isZoomed={isZoomed && isActiveSlide}
+                  onZoomChange={handleZoomChange}
+                  onSlideLoad={handleSlideLoad}
+                  onSlideError={handleSlideError}
+                />
+              );
+            }}
+          />
+        )}
       </View>
 
       {currentError && (

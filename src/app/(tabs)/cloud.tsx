@@ -862,7 +862,7 @@ export default function CloudScreen() {
           // Локальная копия (file://) — приоритетный источник просмотра;
           // preview_url — placeholder во время загрузки оригинала.
           localUri: downloadedUris.get(d.doc_key) ?? undefined,
-          previewUrl: d.preview_url,
+          previewUrl: normalizeVkUrl(d.preview_url),
           // Размеры для «Свойств» без скачивания оригинала (P-09).
           width: d.width,
           height: d.height,
