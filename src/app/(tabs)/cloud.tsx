@@ -56,7 +56,9 @@ import {
   deleteDownloaded,
   downloadCloudDoc,
   ensureDownloadPermission,
+  getActiveDownloadsMap,
   getDownloadedDocKeys,
+  subscribeActiveDownloads,
 } from "../../lib/downloads";
 import { extFromName } from "../../lib/downloadName";
 import { runPool } from "../../lib/concurrency";
@@ -94,6 +96,7 @@ const CloudTile = React.memo(function CloudTile({
   onPress,
   onLongPress,
   onPreviewError,
+  downloadFrac,
 }: {
   item: CloudDoc;
   itemSize: number;
@@ -104,6 +107,8 @@ const CloudTile = React.memo(function CloudTile({
   onPress: () => void;
   onLongPress: () => void;
   onPreviewError?: (item: CloudDoc) => void;
+  /** Доля скачивания 0..1, если файл качается прямо сейчас. */
+  downloadFrac?: number;
 }) {
   const ext = (item.ext || extFromName(item.title)).toLowerCase();
   const isPhoto = PHOTO_EXTS.has(ext);
@@ -123,6 +128,8 @@ const CloudTile = React.memo(function CloudTile({
   const remoteThumbnailStartedRef = useRef(false);
   const remoteThumbnailUrlRef = useRef<string>("");
   const mountedRef = useRef(true);
+  // Идёт ли скачивание этого документа прямо сейчас.
+  const isDownloadingItem = downloadFrac !== undefined;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -258,7 +265,7 @@ const CloudTile = React.memo(function CloudTile({
           </View>
         )}
 
-        {isOnDevice ? (
+        {(!isDownloadingItem && isOnDevice) ? (
           <View style={styles.downloadedMark}>
             <Ionicons name="checkmark" size={13} color="#fff" />
           </View>
@@ -280,6 +287,20 @@ const CloudTile = React.memo(function CloudTile({
             {formatBytes(item.size)}
           </Text>
         </View>
+
+        {isDownloadingItem ? (
+          // Оверлей поверх картинки/заглушки, как индикатор выгрузки на
+          // вкладке «Устройство», но без блокировки открытия плитки.
+          <View style={styles.tileDownloadOverlay}>
+            <ActivityIndicator size="small" color="#fff" />
+            <View style={styles.tileDownloadRow}>
+              <Ionicons name="arrow-down" size={13} color="#fff" />
+              <Text style={styles.tileDownloadPct}>
+                {Math.round(downloadFrac * 100)}%
+              </Text>
+            </View>
+          </View>
+        ) : null}
       </View>
     </Pressable>
   );
@@ -298,6 +319,10 @@ export default function CloudScreen() {
     new Set(),
   );
   const [downloadedUris, setDownloadedUris] = useState<Map<string, string>>(
+    new Map(),
+  );
+  // Активные скачивания: doc_key → доля 0..1 (для индикатора на плитке).
+  const [downloadingDocs, setDownloadingDocs] = useState<Map<string, number>>(
     new Map(),
   );
   const [query, setQuery] = useState("");
@@ -368,6 +393,30 @@ export default function CloudScreen() {
       }
     };
   }, [clearBannerTimer]);
+
+  // Индикатор скачивания на плитках: держим в стейте долю 0..1 по каждому
+  // активному doc_key и обновляем downloadedKeys/downloadedUris по
+  // завершении одиночной загрузки (вне пакетной операции).
+  useEffect(() => {
+    const unsub = subscribeActiveDownloads(
+      () => {
+        setDownloadingDocs(getActiveDownloadsMap());
+      },
+      async (info) => {
+        if (!mountedRef.current || busyBatch || !info.ok) return;
+        const dlSet = await getDownloadedDocKeys();
+        const rows = await getCloudDownloads();
+        if (!mountedRef.current) return;
+        setDownloadedKeys(dlSet);
+        const uris = new Map<string, string>();
+        for (const row of rows) {
+          if (dlSet.has(row.doc_key)) uris.set(row.doc_key, row.local_uri);
+        }
+        setDownloadedUris(uris);
+      },
+    );
+    return () => unsub();
+  }, [busyBatch]);
 
   // Debounce поиска: SQL-запрос уходит только после паузы в наборе (P-04).
   useEffect(() => {
@@ -1058,8 +1107,9 @@ export default function CloudScreen() {
       downloadedKeys,
       busyBatch,
       downloadedUris,
+      downloadingDocs,
     }),
-    [selectMode, selectedKeys, downloadedKeys, busyBatch, downloadedUris],
+    [selectMode, selectedKeys, downloadedKeys, busyBatch, downloadedUris, downloadingDocs],
   );
 
   const renderCloudItem = useCallback(
@@ -1067,6 +1117,7 @@ export default function CloudScreen() {
       const isSelected = selectedKeys.has(item.doc_key);
       const isOnDevice = downloadedKeys.has(item.doc_key);
       const localUri = downloadedUris.get(item.doc_key);
+      const downloadFrac = downloadingDocs.get(item.doc_key);
 
       return (
         <CloudTile
@@ -1076,6 +1127,7 @@ export default function CloudScreen() {
           isSelected={isSelected}
           isOnDevice={isOnDevice}
           localUri={localUri}
+          downloadFrac={downloadFrac}
           onPress={() => {
             // Пока идёт пакетная операция, выделение заблокировано (B-11).
             if (busyBatch) return;
@@ -1093,6 +1145,7 @@ export default function CloudScreen() {
     },
     [
       busyBatch,
+      downloadingDocs,
       downloadedKeys,
       downloadedUris,
       itemSize,
@@ -1433,6 +1486,23 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(31, 143, 78, 0.9)",
     borderRadius: 10,
     padding: 3,
+  },
+  tileDownloadOverlay: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0, 0, 0, 0.55)",
+    justifyContent: "center",
+    alignItems: "center",
+    zIndex: 10,
+  },
+  tileDownloadRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    marginTop: 4,
+  },
+  tileDownloadPct: {
+    color: "#fff",
+    fontSize: 10,
   },
   checkMark: {
     position: "absolute",

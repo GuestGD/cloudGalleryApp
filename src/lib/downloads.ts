@@ -50,10 +50,41 @@ interface DownloadEntry {
   listeners: Set<(frac: number) => void>;
 }
 const activeDownloads = new Map<string, DownloadEntry>();
+const downloadProgressListeners = new Set<() => void>();
+const downloadFinishListeners = new Set<(info: {
+  docKey: string;
+  ok: boolean;
+  error?: unknown;
+}) => void>();
 
 /** Идёт ли в данный момент загрузка документа с таким doc_key. */
 export function isDocDownloading(docKey: string): boolean {
   return Boolean(docKey && activeDownloads.has(docKey));
+}
+
+/** Возвращает копию карты активных скачиваний (doc_key → доля 0..1). */
+export function getActiveDownloadsMap(): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [docKey, entry] of activeDownloads) {
+    out.set(docKey, entry.fraction);
+  }
+  return out;
+}
+
+/**
+ * Подписывает на обновления карты активных скачиваний и на их завершение.
+ * Возвращает функцию отписки.
+ */
+export function subscribeActiveDownloads(
+  onUpdate: () => void,
+  onFinish?: (info: { docKey: string; ok: boolean; error?: unknown }) => void,
+): () => void {
+  downloadProgressListeners.add(onUpdate);
+  if (onFinish) downloadFinishListeners.add(onFinish);
+  return () => {
+    downloadProgressListeners.delete(onUpdate);
+    if (onFinish) downloadFinishListeners.delete(onFinish);
+  };
 }
 
 /**
@@ -918,23 +949,48 @@ export async function downloadDocToVkCloud(
     listeners: new Set(onProgress ? [onProgress] : []),
   };
 
+  let lastDownloadProgressNotify = 0;
   const wrappedProgress = (frac: number) => {
     entry.fraction = frac;
     for (const cb of entry.listeners) cb(frac);
+    // Троттлим глобальные уведомления, чтобы не спамить ререндерами сетки
+    // на каждый тик прогресса скачивания.
+    const now = Date.now();
+    if (frac === 1 || now - lastDownloadProgressNotify >= 150) {
+      lastDownloadProgressNotify = now;
+      downloadProgressListeners.forEach((cb) => cb());
+    }
   };
 
   // Кладем в activeDownloads напрямую результат runDownloadDocToVkCloud
   // (без обертки в new Promise): при отказе без второго подписчика не
   // получится Unhandled Promise Rejection — вызывающий код awaitит этот
-  // промис, а .finally гарантирует очистку реестра после любого исхода.
+  // промис, а обработка ниже гарантирует очистку реестра после любого исхода.
+  let downloadError: unknown = null;
   const entryPromise = runDownloadDocToVkCloud(url, title, ext, {
     ...options,
     onProgress: wrappedProgress,
-  }).finally(() => {
-    if (docKey) activeDownloads.delete(docKey);
   });
   entry.promise = entryPromise;
-  if (docKey) activeDownloads.set(docKey, entry);
+  if (docKey) {
+    activeDownloads.set(docKey, entry);
+    downloadProgressListeners.forEach((cb) => cb());
+  }
+
+  entryPromise.then(
+    () => {},
+    (err) => {
+      downloadError = err;
+    },
+  ).finally(() => {
+    if (docKey) {
+      activeDownloads.delete(docKey);
+      downloadProgressListeners.forEach((cb) => cb());
+      downloadFinishListeners.forEach((cb) =>
+        cb({ docKey, ok: !downloadError, error: downloadError }),
+      );
+    }
+  });
 
   return entryPromise;
 }

@@ -660,14 +660,15 @@ export default function DeviceTabScreen() {
       () => {
         setUploadingUris(getActiveUploadsMap());
       },
-      (info) => {
+      async (info) => {
         // Фоновые одиночные выгрузки обрабатываем только когда не идёт
         // пакетная выгрузка на этой вкладке (она пересканирует сама).
         if (!mountedRef.current || uploadingRef.current) return;
         scanCacheRef.current.delete(currentPathRef.current);
         scanCacheRef.current.delete(uploadedDirRef.current);
-        void loadUploadedLocal();
-        void readFolder(currentPathRef.current, true);
+        await loadUploadedLocal();
+        await readFolder(currentPathRef.current, true);
+        if (!mountedRef.current) return;
         if (!info.ok && info.error) {
           if (info.error instanceof FloodControlError) {
             Alert.alert(
@@ -680,6 +681,10 @@ export default function DeviceTabScreen() {
               info.error instanceof Error ? info.error.message : String(info.error),
             );
           }
+        } else if (info.ok) {
+          // Итоговое уведомление после одиночной выгрузки (как при пакетной),
+          // показываем уже после того, как файл переместился из текущей папки.
+          Alert.alert("Загрузка завершена", "Загружено: 1\nОшибок: 0");
         }
       },
     );
@@ -1049,6 +1054,7 @@ export default function DeviceTabScreen() {
               },
               s,
               {
+                keepRegistryLock: true,
                 shouldStop: () => stopUploadRef.current,
                 onProgress: (frac) => {
                   if (!mountedRef.current) return;
@@ -1094,8 +1100,6 @@ export default function DeviceTabScreen() {
       }
     } finally {
       uploadingRef.current = false;
-      // Снимаем блокировку с неначатых файлов (например, после «Стоп»).
-      clearLocalUrisUploading(chosen.map((m) => m.uri));
       if (mountedRef.current) {
         setUploading(false);
         setUploadStatus("");
@@ -1112,6 +1116,11 @@ export default function DeviceTabScreen() {
       scanCacheRef.current.delete(s.uploadedDir);
       scanCacheRef.current.delete(shownPath);
       await readFolder(shownPath, true);
+
+      // Снимаем блокировку с выгруженных плиток только после пересканирования
+      // папки и перед финальным алертом — во время пересканирования ни одну
+      // выгруженную плитку нельзя нажать и открыть.
+      clearLocalUrisUploading(chosen.map((m) => m.uri));
 
       if (mountedRef.current) {
         if (flood) {

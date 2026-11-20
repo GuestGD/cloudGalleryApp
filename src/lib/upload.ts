@@ -58,11 +58,12 @@ let preferCreateAssetWithoutAlbum = false;
  */
 const activeUploads = new Map<string, number>();
 const progressListeners = new Set<() => void>();
-const finishListeners = new Set<(info: {
+type UploadFinishListener = (info: {
   uri: string;
   ok: boolean;
   error?: unknown;
-}) => void>();
+}) => void | Promise<void>;
+const finishListeners = new Set<UploadFinishListener>();
 // Промисы выгрузок в полёте по ключу — защита от повторного запуска одного файла.
 const inFlightUploads = new Map<string, Promise<UploadLocalItemResult>>();
 
@@ -105,7 +106,7 @@ export function clearLocalUrisUploading(uris: string[]): void {
  */
 export function subscribeActiveUploads(
   onUpdate: () => void,
-  onFinish?: (info: { uri: string; ok: boolean; error?: unknown }) => void,
+  onFinish?: UploadFinishListener,
 ): () => void {
   progressListeners.add(onUpdate);
   if (onFinish) finishListeners.add(onFinish);
@@ -142,6 +143,7 @@ export async function startBackgroundLocalUpload(
     item,
     settings,
     {
+      keepRegistryLock: true,
       onProgress: (frac) => {
         const now = Date.now();
         if (frac === 1 || now - lastProgressUpdate >= 150) {
@@ -161,16 +163,25 @@ export async function startBackgroundLocalUpload(
   } catch (e) {
     error = e;
   } finally {
+    // Перед снятием блокировки дожидаемся всех подписчиков о завершении:
+    // DeviceTabScreen за это время пересканирует папку и уберёт перенесённый
+    // файл из списка, так что плитка не успеет разблокироваться раньше.
+    if (!error) {
+      activeUploads.set(key, 1);
+      progressListeners.forEach((cb) => cb());
+    }
+    await Promise.allSettled(
+      Array.from(finishListeners).map((cb) =>
+        Promise.resolve(cb({
+          uri: item.uri,
+          ok: result ? !result.cancelled : false,
+          error,
+        })),
+      ),
+    );
     inFlightUploads.delete(key);
     activeUploads.delete(key);
     progressListeners.forEach((cb) => cb());
-    finishListeners.forEach((cb) =>
-      cb({
-        uri: item.uri,
-        ok: result ? !result.cancelled : false,
-        error,
-      }),
-    );
   }
   return result ?? {
     cancelled: true,
@@ -396,9 +407,10 @@ export async function uploadLocalMediaItem(
   options: {
     onProgress?: (fraction: number) => void;
     shouldStop?: () => boolean;
+    keepRegistryLock?: boolean;
   } = {},
 ): Promise<UploadLocalItemResult> {
-  const { onProgress, shouldStop } = options;
+  const { onProgress, shouldStop, keepRegistryLock } = options;
   const peerId = Number(settings.peerId);
   const key = localUriKey(item.uri);
   // Прогресс в общий реестр не чаще раза в ~150 мс, чтобы не спамить
@@ -587,8 +599,12 @@ export async function uploadLocalMediaItem(
     return result;
   } finally {
     if (key) {
-      activeUploads.delete(key);
-      progressListeners.forEach((cb) => cb());
+      if (!keepRegistryLock) {
+        activeUploads.delete(key);
+        progressListeners.forEach((cb) => cb());
+      }
+      // keepRegistryLock: ключ остаётся в реестре с прогрессом 1;
+      // вызывающий код удалит его после пересканирования папки.
     }
   }
 }
