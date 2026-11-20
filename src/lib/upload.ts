@@ -15,7 +15,11 @@ import {
   upsertCloudDoc,
 } from "./db";
 import { deleteLocalMediaFiles } from "./downloads";
-import { normalizeLocalUri, toFileUri } from "./localUri";
+import {
+  localUriKey,
+  normalizeLocalUri,
+  toFileUri,
+} from "./localUri";
 import {
   buildDocMessage,
   docEternalUrl,
@@ -45,6 +49,139 @@ const albumMutex = createMutex();
 const chatMutex = createMutex();
 
 let preferCreateAssetWithoutAlbum = false;
+
+/**
+ * Единый реестр активных выгрузок в облако. Ключ — канонический локальный
+ * URI файла (localUriKey), значение — прогресс 0..1. Позволяет плиткам и
+ * экранам судить, идёт ли выгрузка конкретного файла прямо сейчас, и
+ * показывать индикатор с блокировкой открытия плитки.
+ */
+const activeUploads = new Map<string, number>();
+const progressListeners = new Set<() => void>();
+const finishListeners = new Set<(info: {
+  uri: string;
+  ok: boolean;
+  error?: unknown;
+}) => void>();
+// Промисы выгрузок в полёте по ключу — защита от повторного запуска одного файла.
+const inFlightUploads = new Map<string, Promise<UploadLocalItemResult>>();
+
+/** Проверяет, идёт ли прямо сейчас выгрузка файла по URI. */
+export function isLocalUriUploading(uri: string): boolean {
+  return activeUploads.has(localUriKey(uri));
+}
+
+/** Возвращает копию карты активных выгрузок (ключ → прогресс 0..1). */
+export function getActiveUploadsMap(): Map<string, number> {
+  return new Map(activeUploads);
+}
+
+/** Помечает URI как начинающие выгрузку (прогресс 0) и уведомляет подписчиков. */
+export function markLocalUrisUploading(uris: string[]): void {
+  let changed = false;
+  for (const uri of uris) {
+    const key = localUriKey(uri);
+    if (!key || activeUploads.has(key)) continue;
+    activeUploads.set(key, 0);
+    changed = true;
+  }
+  if (changed) progressListeners.forEach((cb) => cb());
+}
+
+/** Снимает отметку выгрузки с URI (например, после «Стоп» в пакетной выгрузке). */
+export function clearLocalUrisUploading(uris: string[]): void {
+  let changed = false;
+  for (const uri of uris) {
+    const key = localUriKey(uri);
+    if (!key) continue;
+    if (activeUploads.delete(key)) changed = true;
+  }
+  if (changed) progressListeners.forEach((cb) => cb());
+}
+
+/**
+ * Подписывает на обновления реестра и на завершение выгрузок.
+ * Возвращает функцию отписки.
+ */
+export function subscribeActiveUploads(
+  onUpdate: () => void,
+  onFinish?: (info: { uri: string; ok: boolean; error?: unknown }) => void,
+): () => void {
+  progressListeners.add(onUpdate);
+  if (onFinish) finishListeners.add(onFinish);
+  return () => {
+    progressListeners.delete(onUpdate);
+    if (onFinish) finishListeners.delete(onFinish);
+  };
+}
+
+/**
+ * Запускает выгрузку одного файла в фоне: помечает ключ в реестре
+ * синхронно (плитка блокируется мгновенно), продолжает выгрузку после
+ * размонтирования вызывающего экрана, и в завершении чистит реестр и
+ * извещает подписчиков. Если файл уже грузится — возвращает существующий промис без дубля.
+ */
+export async function startBackgroundLocalUpload(
+  item: UploadLocalItemInput,
+  settings: AppSettings,
+): Promise<UploadLocalItemResult> {
+  const key = localUriKey(item.uri);
+  if (!key) {
+    // Не удалось ключировать — выгружаем без учёта в реестре.
+    return uploadLocalMediaItem(item, settings);
+  }
+
+  const existing = inFlightUploads.get(key);
+  if (existing) return existing;
+
+  activeUploads.set(key, 0);
+  progressListeners.forEach((cb) => cb());
+
+  let lastProgressUpdate = 0;
+  const promise = uploadLocalMediaItem(
+    item,
+    settings,
+    {
+      onProgress: (frac) => {
+        const now = Date.now();
+        if (frac === 1 || now - lastProgressUpdate >= 150) {
+          lastProgressUpdate = now;
+          activeUploads.set(key, frac);
+          progressListeners.forEach((cb) => cb());
+        }
+      },
+    },
+  );
+
+  inFlightUploads.set(key, promise);
+  let result: UploadLocalItemResult | null = null;
+  let error: unknown = null;
+  try {
+    result = await promise;
+  } catch (e) {
+    error = e;
+  } finally {
+    inFlightUploads.delete(key);
+    activeUploads.delete(key);
+    progressListeners.forEach((cb) => cb());
+    finishListeners.forEach((cb) =>
+      cb({
+        uri: item.uri,
+        ok: result ? !result.cancelled : false,
+        error,
+      }),
+    );
+  }
+  return result ?? {
+    cancelled: true,
+    docKey: "",
+    msgId: 0,
+    localUri: item.uri,
+    size: item.size,
+    mtimeSec: item.mtimeSec,
+    moved: false,
+  };
+}
 
 function isCorruptedMediaLibraryError(error: unknown): boolean {
   const message = String((error as any)?.message ?? error ?? "");
@@ -263,6 +400,21 @@ export async function uploadLocalMediaItem(
 ): Promise<UploadLocalItemResult> {
   const { onProgress, shouldStop } = options;
   const peerId = Number(settings.peerId);
+  const key = localUriKey(item.uri);
+  // Прогресс в общий реестр не чаще раза в ~150 мс, чтобы не спамить
+  // ререндерами плиток на каждый тик createUploadTask.
+  let lastRegistryProgress = 0;
+  const wrappedOnProgress = (frac: number) => {
+    onProgress?.(frac);
+    const now = Date.now();
+    if (key && (frac === 1 || now - lastRegistryProgress >= 150)) {
+      lastRegistryProgress = now;
+      if (activeUploads.has(key)) {
+        activeUploads.set(key, frac);
+        progressListeners.forEach((cb) => cb());
+      }
+    }
+  };
   const chatKey = `${settings.groupId.replace(/\D/g, "")}:${peerId}`;
 
   let size = item.size;
@@ -288,40 +440,42 @@ export async function uploadLocalMediaItem(
   let randomId = Number(pending?.random_id ?? 0);
   if (!randomId) randomId = await generateUniqueRandomId();
 
-  if (!attach) {
-    savedDoc = await uploadFileToDocs(
-      settings.vkToken,
-      settings.groupId,
-      item.uri,
-      item.name,
-      onProgress,
-    );
-    attach = docToAttachment(savedDoc);
-    await savePendingChat({
-      pkey,
-      chat_key: chatKey,
-      attach,
-      title: item.name,
-      size,
-      folder: item.folderPath,
-      random_id: randomId,
-      doc_json: JSON.stringify(savedDoc),
-    });
-  } else if (!pending?.random_id) {
-    await savePendingChat({
-      pkey,
-      chat_key: chatKey,
-      attach,
-      title: pending?.title ?? item.name,
-      size: pending?.size ?? size,
-      folder: pending?.folder ?? item.folderPath,
-      random_id: randomId,
-      doc_json: pending?.doc_json ?? "",
-    });
-  }
+  let result: UploadLocalItemResult | null = null;
+  try {
+    if (!attach) {
+      savedDoc = await uploadFileToDocs(
+        settings.vkToken,
+        settings.groupId,
+        item.uri,
+        item.name,
+        wrappedOnProgress,
+      );
+      attach = docToAttachment(savedDoc);
+      await savePendingChat({
+        pkey,
+        chat_key: chatKey,
+        attach,
+        title: item.name,
+        size,
+        folder: item.folderPath,
+        random_id: randomId,
+        doc_json: JSON.stringify(savedDoc),
+      });
+    } else if (!pending?.random_id) {
+      await savePendingChat({
+        pkey,
+        chat_key: chatKey,
+        attach,
+        title: pending?.title ?? item.name,
+        size: pending?.size ?? size,
+        folder: pending?.folder ?? item.folderPath,
+        random_id: randomId,
+        doc_json: pending?.doc_json ?? "",
+      });
+    }
 
-  return chatMutex.runExclusive(async () => {
-    if (shouldStop?.()) {
+    result = await chatMutex.runExclusive(async () => {
+      if (shouldStop?.()) {
       return {
         cancelled: true,
         docKey: "",
@@ -429,5 +583,12 @@ export async function uploadLocalMediaItem(
       mtimeSec: localInfo.mtimeSec,
       moved,
     };
-  });
+    });
+    return result;
+  } finally {
+    if (key) {
+      activeUploads.delete(key);
+      progressListeners.forEach((cb) => cb());
+    }
+  }
 }

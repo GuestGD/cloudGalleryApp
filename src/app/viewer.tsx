@@ -64,11 +64,12 @@ import {
   deleteChatMessage,
   formatBytes,
   refreshDocUrl,
-  FloodControlError,
 } from "../lib/vk";
 import {
   ensureUploadPrivacyConfirmed,
-  uploadLocalMediaItem,
+  isLocalUriUploading,
+  subscribeActiveUploads,
+  startBackgroundLocalUpload,
 } from "../lib/upload";
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
@@ -477,15 +478,18 @@ function ZoomableImage({
 
   const handleProgress = useCallback(
     (e: any) => {
-      const ne = e.nativeEvent ?? e;
-      const loaded = Number(ne.loadedBytes ?? 0);
-      const total = Number(ne.totalBytes ?? 0);
-      setProgress({ loaded, total });
+      // expo-image v58: loaded и total приходят прямо в событии, а не в
+      // e.nativeEvent — иначе получаем спам предупреждений и 0/0.
+      const loadedBytes = Number(e?.loaded ?? 0);
+      const totalBytes = Number(e?.total ?? 0);
+      setProgress({ loaded: loadedBytes, total: totalBytes });
       if (__DEV__) {
         const t = Date.now() - loadStartTimeRef.current;
-        const pct = total ? Math.round((loaded / total) * 100) : -1;
+        const pct = totalBytes
+          ? Math.round((loadedBytes / totalBytes) * 100)
+          : -1;
         console.log(
-          `[ViewerImage] progress uri=${uri} t=${t}ms ${loaded}/${total}${total ? ` (${pct}%)` : ""}`,
+          `[ViewerImage] progress uri=${uri} t=${t}ms ${loadedBytes}/${totalBytes}${totalBytes ? ` (${pct}%)` : ""}`,
         );
       }
     },
@@ -578,6 +582,7 @@ function ZoomableImage({
         {/* Индикатор загрузки — абсолютный оверлей вне зоны анимации зума;
             никогда не заходит под нижнюю панель (footer). */}
         {loading &&
+          !loaded &&
           !error &&
           (isActiveSlide || loaded) &&
           !(initiallyLoaded || (isFile && resolvedLoadedUri === uri)) && (
@@ -707,8 +712,9 @@ export default function ViewerScreen() {
   const [downloading, setDownloading] = useState(false);
   const [deletingLocal, setDeletingLocal] = useState(false);
   const [deletingChat, setDeletingChat] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [uploadPct, setUploadPct] = useState(0);
+  // Файл из реестра активных выгрузок — выгружается прямо сейчас (в т. ч.
+  // из другого окна просмотра после возврата на вкладку «Устройство»).
+  const [currentIsUploading, setCurrentIsUploading] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
   const [isDownloaded, setIsDownloaded] = useState(false);
   const mountedRef = useRef(true);
@@ -936,6 +942,23 @@ export default function ViewerScreen() {
       loadedUris.clear();
     };
   }, []);
+
+  // Реестр активных выгрузок: если текущий локальный файл выгружается
+  // (в т. ч. после возврата с вкладки «Устройство»), блокируем его действия
+  // и показываем бейдж «Выгружается…» вместо кнопок.
+  useEffect(() => {
+    const update = () => {
+      if (!mountedRef.current) return;
+      setCurrentIsUploading(
+        Boolean(
+          current && current.isLocal && isLocalUriUploading(current.url),
+        ),
+      );
+    };
+    update();
+    const unsub = subscribeActiveUploads(update);
+    return () => unsub();
+  }, [current]);
 
   const handleZoomChange = useCallback((zoomed: boolean) => {
     setIsZoomed(zoomed);
@@ -1265,13 +1288,7 @@ export default function ViewerScreen() {
   const handleUploadToCloud = async () => {
     const targetIndex = activeIndex;
     const target = itemsRef.current[targetIndex];
-    if (
-      !target ||
-      !target.isLocal ||
-      target.inCloud ||
-      uploading ||
-      deletingLocal
-    ) {
+    if (!target || !target.isLocal || target.inCloud || deletingLocal) {
       return;
     }
 
@@ -1294,66 +1311,21 @@ export default function ViewerScreen() {
     const folderPath = slashIdx > 0 ? cleanPath.slice(0, slashIdx) : "";
     const ext = (target.ext || extFromName(target.title)).toLowerCase();
 
-    setUploading(true);
-    setUploadPct(0);
-    let lastProgressUpdate = 0;
-
-    try {
-      const result = await uploadLocalMediaItem(
-        {
-          uri: target.url,
-          name: target.title,
-          ext,
-          size: target.size,
-          mtimeSec: target.mtimeSec ?? 0,
-          folderPath,
-        },
-        s,
-        {
-          onProgress: (frac) => {
-            if (!mountedRef.current) return;
-            const now = Date.now();
-            if (frac === 1 || now - lastProgressUpdate >= 200) {
-              lastProgressUpdate = now;
-              setUploadPct(Math.round(frac * 100));
-            }
-          },
-        },
-      );
-
-      if (result.cancelled || !mountedRef.current) return;
-
-      const next = itemsRef.current.map((it, idx) =>
-        idx === targetIndex
-          ? {
-              ...it,
-              inCloud: true,
-              url: result.localUri,
-              filePath: toLocalPath(result.localUri),
-              size: result.size,
-              mtimeSec: result.mtimeSec,
-            }
-          : it,
-      );
-      itemsRef.current = next;
-      setItems(next);
-      setViewerItems(next);
-    } catch (e: any) {
-      if (!mountedRef.current) return;
-      if (e instanceof FloodControlError) {
-        Alert.alert(
-          "Лимит ВК (100 сообщений за раз)",
-          "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженный файл остаётся в очереди и отправится при следующем запуске.",
-        );
-      } else {
-        Alert.alert("Ошибка загрузки", e?.message ?? String(e));
-      }
-    } finally {
-      if (mountedRef.current) {
-        setUploading(false);
-        setUploadPct(0);
-      }
-    }
+    // Выгрузка уходит в фон: реестр заполняется синхронно, плитка сразу
+    // блокируется с индикатором, а экран просмотра закрывается. Ошибки
+    // всплывут на вкладке «Устройство» через реестр активных выгрузок.
+    void startBackgroundLocalUpload(
+      {
+        uri: target.url,
+        name: target.title,
+        ext,
+        size: target.size,
+        mtimeSec: target.mtimeSec ?? 0,
+        folderPath,
+      },
+      s,
+    );
+    router.back();
   };
 
   const closeShareMenu = useCallback(() => {
@@ -1599,32 +1571,21 @@ export default function ViewerScreen() {
               )}
             </Pressable>
           ) : current.isLocal && !current.inCloud ? (
-            <Pressable
-              style={[
-                styles.topBarUploadBtn,
-                (uploading || deletingLocal) && styles.btnDisabled,
-              ]}
-              onPress={handleUploadToCloud}
-              disabled={uploading || deletingLocal}
-            >
-              {uploading ? (
-                <View style={styles.btnContent}>
-                  <ActivityIndicator size="small" color="#fff" />
-                  <Text style={styles.topBarBtnText}>
-                    {uploadPct > 0 ? `Загрузка ${uploadPct}%` : "Загрузка..."}
-                  </Text>
-                </View>
-              ) : (
-                <>
-                  <Ionicons
-                    name="cloud-upload-outline"
-                    size={16}
-                    color="#fff"
-                  />
-                  <Text style={styles.topBarBtnText}>В облако</Text>
-                </>
-              )}
-            </Pressable>
+            currentIsUploading ? (
+              <View style={[styles.topBarUploadBtn, { backgroundColor: "#1e2633" }]}>
+                <ActivityIndicator size="small" color="#fff" />
+                <Text style={styles.topBarBtnText}>Выгружается…</Text>
+              </View>
+            ) : (
+              <Pressable
+                style={[styles.topBarUploadBtn, deletingLocal && styles.btnDisabled]}
+                onPress={handleUploadToCloud}
+                disabled={deletingLocal}
+              >
+                <Ionicons name="cloud-upload-outline" size={16} color="#fff" />
+                <Text style={styles.topBarBtnText}>В облако</Text>
+              </Pressable>
+            )
           ) : current.isLocal && current.inCloud ? (
             <View style={styles.topBarInCloudBadge}>
               <Ionicons name="cloud-done" size={15} color="#4cd97b" />
@@ -1635,11 +1596,11 @@ export default function ViewerScreen() {
             ref={moreBtnRef}
             style={[
               styles.topBarMoreBtn,
-              (sharing || uploading) && styles.btnDisabled,
+              (sharing || currentIsUploading) && styles.btnDisabled,
             ]}
             onPress={openShareMenu}
             hitSlop={8}
-            disabled={sharing || uploading}
+            disabled={sharing || currentIsUploading}
           >
             {sharing ? (
               <ActivityIndicator size="small" color="#f0f4f8" />
@@ -1658,7 +1619,7 @@ export default function ViewerScreen() {
             data={items}
             horizontal
             pagingEnabled
-            scrollEnabled={!isZoomed && !uploading}
+            scrollEnabled={!isZoomed && !currentIsUploading}
             showsHorizontalScrollIndicator={false}
             removeClippedSubviews={false}
             initialScrollIndex={session.initialIndex}
@@ -1691,7 +1652,9 @@ export default function ViewerScreen() {
               const key = item.docKey ?? item.url;
               // Каждый слайд грузит свой актуальный uri: разрешённый источник
               // (локальная копия / обновлённая ссылка), либо исходный item.url.
-              const uri = resolvedUrls[key] ?? item.url;
+              // item.localUri есть сразу для уже скачанных фото (file:// в
+              // Pictures/vkCloud) — открываем мгновенно без сетевого запроса.
+              const uri = resolvedUrls[key] ?? item.localUri ?? item.url;
               const slideVersion = slideVersions[key] ?? 0;
               return isVideo ? (
                 <VideoSlide
@@ -1755,23 +1718,27 @@ export default function ViewerScreen() {
           </View>
         ) : null}
         {current.isLocal ? (
-          <Pressable
-            style={[
-              styles.btnDeleteLocal,
-              (deletingLocal || uploading) && styles.btnDisabled,
-            ]}
-            onPress={handleDeleteLocal}
-            disabled={deletingLocal || uploading}
-          >
-            {deletingLocal ? (
+          currentIsUploading ? (
+            <View style={[styles.btnDeleteLocal, { backgroundColor: "#1e2633" }]}>
               <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <>
-                <Ionicons name="trash-outline" size={16} color="#fff" />
-                <Text style={styles.btnTxt}>Удалить с устройства</Text>
-              </>
-            )}
-          </Pressable>
+              <Text style={styles.btnTxt}>Выгружается…</Text>
+            </View>
+          ) : (
+            <Pressable
+              style={[styles.btnDeleteLocal, deletingLocal && styles.btnDisabled]}
+              onPress={handleDeleteLocal}
+              disabled={deletingLocal}
+            >
+              {deletingLocal ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <>
+                  <Ionicons name="trash-outline" size={16} color="#fff" />
+                  <Text style={styles.btnTxt}>Удалить с устройства</Text>
+                </>
+              )}
+            </Pressable>
+          )
         ) : (
           <View style={styles.actions}>
             {isDownloaded ? (
@@ -1779,10 +1746,10 @@ export default function ViewerScreen() {
                 style={[
                   styles.btnDeleteLocal,
                   styles.btnGrow,
-                  (deletingLocal || uploading) && styles.btnDisabled,
+                  (deletingLocal || currentIsUploading) && styles.btnDisabled,
                 ]}
                 onPress={handleDeleteFromDevice}
-                disabled={deletingLocal || uploading}
+                disabled={deletingLocal || currentIsUploading}
               >
                 {deletingLocal ? (
                   <ActivityIndicator size="small" color="#fff" />

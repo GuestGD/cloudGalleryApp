@@ -57,8 +57,12 @@ import SortMenuModal, {
   type SortField,
 } from "../../components/SortMenuModal";
 import {
+  clearLocalUrisUploading,
   ensureUploadPrivacyConfirmed,
+  getActiveUploadsMap,
+  markLocalUrisUploading,
   moveFileToDir,
+  subscribeActiveUploads,
   uploadLocalMediaItem,
 } from "../../lib/upload";
 
@@ -365,6 +369,14 @@ export default function DeviceTabScreen() {
     new Map(),
   );
   const [uploadedDir, setUploadedDir] = useState("");
+  // Активные выгрузки из единого реестра (lib/upload): canonical URI → прогресс 0..1.
+  const [uploadingUris, setUploadingUris] = useState<Map<string, number>>(
+    new Map(),
+  );
+  const uploadedDirRef = useRef(uploadedDir);
+  useEffect(() => {
+    uploadedDirRef.current = uploadedDir;
+  }, [uploadedDir]);
 
   // Имя файла может отличаться от URI в учёте скачиваний — индексируем копии
   // по фактическому имени, чтобы метка «в облаке» не зависела от формата URI.
@@ -640,6 +652,40 @@ export default function DeviceTabScreen() {
     [scanFolder],
   );
 
+  // Подписка на единый реестр выгрузок: плитки показывают индикатор и
+  // блокируются, а по завершении фоновой одиночной выгрузки (из ViewerScreen)
+  // пересканируем открытую папку, чтобы файл получил зелёное облачко.
+  useEffect(() => {
+    const unsub = subscribeActiveUploads(
+      () => {
+        setUploadingUris(getActiveUploadsMap());
+      },
+      (info) => {
+        // Фоновые одиночные выгрузки обрабатываем только когда не идёт
+        // пакетная выгрузка на этой вкладке (она пересканирует сама).
+        if (!mountedRef.current || uploadingRef.current) return;
+        scanCacheRef.current.delete(currentPathRef.current);
+        scanCacheRef.current.delete(uploadedDirRef.current);
+        void loadUploadedLocal();
+        void readFolder(currentPathRef.current, true);
+        if (!info.ok && info.error) {
+          if (info.error instanceof FloodControlError) {
+            Alert.alert(
+              "Лимит ВК (100 сообщений за раз)",
+              "Отправь любое сообщение (хоть '.') в чат группы ВК и повтори загрузку. Уже загруженные файлы остаются в очереди и отправятся при следующем запуске.",
+            );
+          } else {
+            Alert.alert(
+              "Ошибка загрузки",
+              info.error instanceof Error ? info.error.message : String(info.error),
+            );
+          }
+        }
+      },
+    );
+    return () => unsub();
+  }, [loadUploadedLocal, readFolder]);
+
   useFocusEffect(
     useCallback(() => {
       loadUploadedLocal();
@@ -853,7 +899,11 @@ export default function DeviceTabScreen() {
 
   const selectTop10NotInCloud = () => {
     const bySize = [...media]
-      .filter((m) => !isInCloud(cloudMatch, m))
+      .filter(
+        (m) =>
+          !isInCloud(cloudMatch, m) &&
+          !uploadingUris.has(localUriKey(m.uri)),
+      )
       .sort((a, b) => b.size - a.size)
       .slice(0, 10);
     if (!bySize.length) {
@@ -930,6 +980,12 @@ export default function DeviceTabScreen() {
 
     try {
       setUploading(true);
+
+      // Помечаем все выгружаемые файлы в реестре синхронно — плитки сразу
+      // получают индикатор и блокируются от открытия/выделения.
+      markLocalUrisUploading(
+        chosen.filter((m) => !isInCloud(cloudMatch, m)).map((m) => m.uri),
+      );
 
       // Единый конвейер: загрузка в Docs (2 потока) → отправка в чат (сериально через chatMutex).
       await runPool(
@@ -1038,6 +1094,8 @@ export default function DeviceTabScreen() {
       }
     } finally {
       uploadingRef.current = false;
+      // Снимаем блокировку с неначатых файлов (например, после «Стоп»).
+      clearLocalUrisUploading(chosen.map((m) => m.uri));
       if (mountedRef.current) {
         setUploading(false);
         setUploadStatus("");
@@ -1155,8 +1213,8 @@ export default function DeviceTabScreen() {
 
   // Стабильные пропсы FlashList v2: мемоизация extraData/строк/заголовка (P-11).
   const listExtraData = useMemo(
-    () => ({ selectMode, selected, cloudMatch }),
-    [selectMode, selected, cloudMatch],
+    () => ({ selectMode, selected, cloudMatch, uploadingUris }),
+    [selectMode, selected, cloudMatch, uploadingUris],
   );
 
   const listHeader = useMemo(
@@ -1185,14 +1243,18 @@ export default function DeviceTabScreen() {
     ({ item, index }: { item: MediaEntry; index: number }) => {
       const isSelected = selected.has(item.uri);
       const inCloud = isInCloud(cloudMatch, item);
+      const uploadFrac = uploadingUris.get(localUriKey(item.uri));
+      const isUploadingItem = uploadFrac !== undefined;
       return (
         <Pressable
           style={{ width: itemSize, height: itemSize, padding: 1.5 }}
           onPress={() => {
+            if (isUploadingItem) return;
             if (selectMode) toggleItem(item.uri);
             else openMediaViewer(index);
           }}
           onLongPress={() => {
+            if (isUploadingItem) return;
             setSelectMode(true);
             toggleItem(item.uri);
           }}
@@ -1214,7 +1276,17 @@ export default function DeviceTabScreen() {
                 contentFit="cover"
               />
             )}
-            {inCloud ? (
+            {isUploadingItem && (
+              <View style={styles.tileUploadOverlay}>
+                <ActivityIndicator size="small" color="#fff" />
+                {uploadFrac > 0 ? (
+                  <Text style={styles.tileUploadPct}>
+                    {Math.round(uploadFrac * 100)}%
+                  </Text>
+                ) : null}
+              </View>
+            )}
+            {!isUploadingItem && inCloud ? (
               <View style={styles.cloudMark}>
                 <Ionicons name="cloud-done" size={13} color="#fff" />
               </View>
@@ -1245,6 +1317,7 @@ export default function DeviceTabScreen() {
       selected,
       toggleItem,
       cloudMatch,
+      uploadingUris,
     ],
   );
 
@@ -1498,6 +1571,19 @@ const styles = StyleSheet.create({
   },
   tileSelected: { borderColor: "#4ea1ff" },
   thumb: { width: "100%", height: "100%" },
+  tileUploadOverlay: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: "rgba(0, 0, 0, 0.55)",
+    justifyContent: "center",
+    alignItems: "center",
+    zIndex: 10,
+  },
+  tileUploadPct: {
+    color: "#fff",
+    fontSize: 10,
+    fontWeight: "600",
+    marginTop: 6,
+  },
   videoPlaceholder: {
     flex: 1,
     justifyContent: "center",
