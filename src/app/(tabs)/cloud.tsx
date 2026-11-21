@@ -78,6 +78,34 @@ const TAGS_LIMIT = 20;
 /** Задержка поиска: SQL-запрос не выполняется на каждый символ (P-04). */
 const SEARCH_DEBOUNCE_MS = 250;
 
+/** Извлекает уникальные #теги из строки поиска в нижнем регистре. */
+function extractQueryTags(text: string): string[] {
+  const matches = text.match(/#[a-zA-Zа-яА-ЯёЁ0-9_]+/g);
+  if (!matches) return [];
+  return Array.from(new Set(matches.map((t) => t.toLowerCase())));
+}
+
+/** Добавляет тег в строку поиска или удаляет его, если он уже там есть. */
+function toggleTagInQuery(currentQuery: string, tag: string): string {
+  const target = tag.toLowerCase();
+  const tokens = currentQuery.trim().split(/\s+/).filter(Boolean);
+  if (tokens.some((t) => t.toLowerCase() === target)) {
+    return tokens.filter((t) => t.toLowerCase() !== target).join(" ");
+  }
+
+  // На случай слитно введённых тегов (например, "#jpg#y2024") — удаляем по границе тега.
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const inlineRe = new RegExp(`${escaped}(?![a-zA-Zа-яА-ЯёЁ0-9_])`, "gi");
+  if (inlineRe.test(currentQuery)) {
+    return currentQuery
+      .replace(inlineRe, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  return [...tokens, tag].join(" ");
+}
+
 /**
  * Ячейка сетки облака (P-08): превью по приоритету:
  * 1) нормализованный preview_url (если не упал),
@@ -327,7 +355,6 @@ export default function CloudScreen() {
   );
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [activeTag, setActiveTag] = useState<string>("all");
   const [sortField, setSortField] = useState<SortField>("date");
   const [sortDir, setSortDir] = useState<SortDirection>("desc");
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
@@ -464,7 +491,6 @@ export default function CloudScreen() {
         const [res, tags, total] = await Promise.all([
           queryCloudDocs({
             query: debouncedQuery,
-            tag: activeTag === "all" ? "" : activeTag,
             sortField: sortField as CloudDocsSortField,
             sortDir: sortDir as CloudDocsSortDirection,
           }),
@@ -485,7 +511,7 @@ export default function CloudScreen() {
     return () => {
       cancelled = true;
     };
-  }, [debouncedQuery, activeTag, sortField, sortDir, reloadToken]);
+  }, [debouncedQuery, sortField, sortDir, reloadToken]);
 
   useFocusEffect(
     useCallback(() => {
@@ -812,6 +838,27 @@ export default function CloudScreen() {
 
   // Теги и документы уже отфильтрованы/посчитаны в SQL (P-04).
   const availableTags = tagCounts;
+
+  // Подсветка чипов завязана на текущий query (без задержки debounce).
+  const selectedTags = useMemo(
+    () => new Set(extractQueryTags(query)),
+    [query],
+  );
+  const isAllSelected = query.trim().length === 0;
+
+  const handleSelectAllTags = useCallback(() => {
+    setQuery("");
+    setDebouncedQuery("");
+  }, []);
+
+  const handleToggleTag = useCallback(
+    (tag: string) => {
+      const next = toggleTagInQuery(query, tag);
+      setQuery(next);
+      setDebouncedQuery(next);
+    },
+    [query],
+  );
 
   const selectedItems = useMemo(
     () => docs.filter((d) => selectedKeys.has(d.doc_key)),
@@ -1168,7 +1215,7 @@ export default function CloudScreen() {
           style={styles.search}
           value={query}
           onChangeText={setQuery}
-          placeholder="Поиск по имени или #тегу..."
+          placeholder="Поиск по тегу..."
           placeholderTextColor="#6b7688"
         />
         <Pressable
@@ -1227,22 +1274,25 @@ export default function CloudScreen() {
         contentContainerStyle={styles.tagsContent}
       >
         <Pressable
-          style={[styles.chip, activeTag === "all" && styles.chipActive]}
-          onPress={() => setActiveTag("all")}
+          style={[styles.chip, isAllSelected && styles.chipActive]}
+          onPress={handleSelectAllTags}
         >
           <Text style={styles.chipText}>Все ({allCount})</Text>
         </Pressable>
-        {availableTags.map(({ tag, count }) => (
-          <Pressable
-            key={tag}
-            style={[styles.chip, activeTag === tag && styles.chipActive]}
-            onPress={() => setActiveTag(activeTag === tag ? "all" : tag)}
-          >
-            <Text style={styles.chipText}>
-              {tag} ({count})
-            </Text>
-          </Pressable>
-        ))}
+        {availableTags.map(({ tag, count }) => {
+          const isSelected = selectedTags.has(tag.toLowerCase());
+          return (
+            <Pressable
+              key={tag}
+              style={[styles.chip, isSelected && styles.chipActive]}
+              onPress={() => handleToggleTag(tag)}
+            >
+              <Text style={styles.chipText}>
+                {tag} ({count})
+              </Text>
+            </Pressable>
+          );
+        })}
       </ScrollView>
 
       <View style={styles.statsRow}>

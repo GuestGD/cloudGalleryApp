@@ -45,15 +45,20 @@
       [
         "expo-media-library",
         {
-          "granularPermissions": [
-            "photo",
-            "video"
-          ]
+          "granularPermissions": ["photo", "video"]
         }
       ],
       "./plugins/withStorageAccess",
+      [
+        "./plugins/withDebugVariant",
+        {
+          "suffix": ".debug",
+          "appName": "CloudGallery Debug"
+        }
+      ],
       "expo-secure-store",
-      "expo-sharing"
+      "expo-sharing",
+      "expo-localization"
     ],
     "experiments": {
       "typedRoutes": true,

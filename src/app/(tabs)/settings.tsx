@@ -1,4 +1,4 @@
-import Constants from "expo-constants";
+import * as Application from "expo-application";
 import * as IntentLauncher from "expo-intent-launcher";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useEffect, useState } from "react";
@@ -16,10 +16,10 @@ import {
   View,
 } from "react-native";
 import {
-  loadSettings,
-  saveSettings,
   clearCloudDocs,
   clearPendingChat,
+  loadSettings,
+  saveSettings,
 } from "../../lib/db";
 import { detectPeerId, fetchGroupInfo, fetchPeerLabel } from "../../lib/vk";
 
@@ -32,7 +32,7 @@ const ALLOWED_UPLOAD_ROOTS = [
 
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
 const APP_PACKAGE =
-  Constants.expoConfig?.android?.package ?? "com.anonymous.CloudGalleryApp";
+  Application.applicationId ?? "com.anonymous.CloudGalleryApp";
 
 /** GROUP_ID — только цифры (ведущий «-» у id сообщества отбрасывается). */
 export function sanitizeGroupId(raw: string): string {

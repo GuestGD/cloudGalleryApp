@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { FlashList, FlashListRef } from "@shopify/flash-list";
-import Constants from "expo-constants";
+import * as Application from "expo-application";
 import { Directory, File } from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
 import { Image } from "expo-image";
@@ -12,8 +12,8 @@ import {
   Alert,
   BackHandler,
   Linking,
-  NativeSyntheticEvent,
   NativeScrollEvent,
+  NativeSyntheticEvent,
   PermissionsAndroid,
   Platform,
   Pressable,
@@ -25,19 +25,23 @@ import {
   ViewInstance,
 } from "react-native";
 import ScrollToTopButton from "../../components/ScrollToTopButton";
+import SortMenuModal, {
+  formatSortButtonLabel,
+  type SortAnchor,
+  type SortDirection,
+  type SortField,
+} from "../../components/SortMenuModal";
 import { runPool } from "../../lib/concurrency";
 import {
   getCloudDocNameIndex,
   getCloudDocSizeIndex,
   getDownloadedLocalMap,
   getUploadedLocalMap,
-  type DownloadedLocalRef,
   loadSettings,
   removeLocalCloudLink,
   saveLocalCloudLink,
+  type DownloadedLocalRef,
 } from "../../lib/db";
-import { setViewerSession } from "../../lib/viewerStore";
-import { FloodControlError, formatBytes } from "../../lib/vk";
 import {
   canWriteToVkCloudDir,
   deleteDownloaded,
@@ -50,12 +54,6 @@ import {
   toFileUri,
   toLocalPath,
 } from "../../lib/localUri";
-import SortMenuModal, {
-  formatSortButtonLabel,
-  type SortAnchor,
-  type SortDirection,
-  type SortField,
-} from "../../components/SortMenuModal";
 import {
   clearLocalUrisUploading,
   ensureUploadPrivacyConfirmed,
@@ -65,11 +63,13 @@ import {
   subscribeActiveUploads,
   uploadLocalMediaItem,
 } from "../../lib/upload";
+import { setViewerSession } from "../../lib/viewerStore";
+import { FloodControlError, formatBytes } from "../../lib/vk";
 
 const ROOT_PATH = "/storage/emulated/0";
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
 const APP_PACKAGE =
-  Constants.expoConfig?.android?.package ?? "com.anonymous.CloudGalleryApp";
+  Application.applicationId ?? "com.anonymous.CloudGalleryApp";
 const PHOTO_EXTS = new Set([
   "jpg",
   "jpeg",
@@ -383,7 +383,9 @@ export default function DeviceTabScreen() {
   const downloadedByName = useMemo(() => {
     const map: DownloadedNameMap = new Map();
     for (const ref of downloadedLocal.values()) {
-      const name = String(ref.fileName ?? "").trim().toLowerCase();
+      const name = String(ref.fileName ?? "")
+        .trim()
+        .toLowerCase();
       if (name && !map.has(name)) map.set(name, ref);
     }
     return map;
@@ -678,7 +680,9 @@ export default function DeviceTabScreen() {
           } else {
             Alert.alert(
               "Ошибка загрузки",
-              info.error instanceof Error ? info.error.message : String(info.error),
+              info.error instanceof Error
+                ? info.error.message
+                : String(info.error),
             );
           }
         } else if (info.ok) {
@@ -907,8 +911,7 @@ export default function DeviceTabScreen() {
     const bySize = [...media]
       .filter(
         (m) =>
-          !isInCloud(cloudMatch, m) &&
-          !uploadingUris.has(localUriKey(m.uri)),
+          !isInCloud(cloudMatch, m) && !uploadingUris.has(localUriKey(m.uri)),
       )
       .sort((a, b) => b.size - a.size)
       .slice(0, 10);
@@ -1153,7 +1156,11 @@ export default function DeviceTabScreen() {
         "Выбранные файлы будут удалены из памяти телефона. Файлы в облаке сохранятся.",
         [
           { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
-          { text: "Удалить", style: "destructive", onPress: () => resolve(true) },
+          {
+            text: "Удалить",
+            style: "destructive",
+            onPress: () => resolve(true),
+          },
         ],
         // Закрытие диалога «Назад» или тапом мимо не должно подвешивать UI (B-12).
         { cancelable: true, onDismiss: () => resolve(false) },
@@ -1372,9 +1379,7 @@ export default function DeviceTabScreen() {
           onPress={openSortMenu}
         >
           <Ionicons name="swap-vertical" size={16} color="#f0f4f8" />
-          <Text style={styles.sortTxt}>
-            {formatSortButtonLabel(sortField)}
-          </Text>
+          <Text style={styles.sortTxt}>{formatSortButtonLabel(sortField)}</Text>
           <Ionicons
             name={sortDir === "asc" ? "arrow-up" : "arrow-down"}
             size={13}
@@ -1436,10 +1441,7 @@ export default function DeviceTabScreen() {
             ) : null
           }
         />
-        <ScrollToTopButton
-          visible={showScrollTop}
-          onPress={scrollToTop}
-        />
+        <ScrollToTopButton visible={showScrollTop} onPress={scrollToTop} />
       </View>
 
       {!uploading && selectMode && selected.size > 0 ? (

@@ -600,6 +600,28 @@ function escapeLikePattern(value: string): string {
 }
 
 /**
+ * Разбирает строку поиска на отдельные токены (по пробелам).
+ * Если теги введены слитно (например, `#jpg#y2024`), разбивает их по `#`.
+ */
+function splitSearchTokens(rawQuery: string): string[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return [];
+  const tokens: string[] = [];
+  for (const part of q.split(/\s+/)) {
+    if (!part) continue;
+    if (part.startsWith("#") && (part.match(/#/g)?.length ?? 0) > 1) {
+      const subTags = part.match(/#[a-zа-яё0-9_]+/gi);
+      if (subTags && subTags.length > 0) {
+        tokens.push(...subTags.map((t) => t.toLowerCase()));
+        continue;
+      }
+    }
+    tokens.push(part);
+  }
+  return Array.from(new Set(tokens));
+}
+
+/**
  * Фильтрация, сортировка и подсчёт в SQL (P-04): приложение не держит в
  * памяти все документы и не пересчитывает их на каждый символ поиска.
  */
@@ -614,15 +636,32 @@ export async function queryCloudDocs({
   const where: string[] = [];
   const params: SqlParam[] = [];
 
-  const q = query.trim().toLowerCase();
-  if (q) {
-    const like = `%${escapeLikePattern(q)}%`;
-    where.push("(title_lc LIKE ? ESCAPE '\\' OR text_lc LIKE ? ESCAPE '\\')");
-    params.push(like, like);
+  const tokens = splitSearchTokens(query);
+  for (const token of tokens) {
+    if (token.startsWith("#") && token.length > 1) {
+      // Если тег точно есть в doc_tags — ищем по индексу doc_tags, чтобы
+      // #dir_foto не цеплял #dir_foto_archive. Пока тег не дописан
+      // (в doc_tags нет точного совпадения), ищем по подстроке LIKE.
+      const like = `%${escapeLikePattern(token)}%`;
+      where.push(
+        `(
+          doc_key IN (SELECT doc_key FROM doc_tags WHERE tag = ?)
+          OR (
+            NOT EXISTS (SELECT 1 FROM doc_tags WHERE tag = ?)
+            AND (title_lc LIKE ? ESCAPE '\\' OR text_lc LIKE ? ESCAPE '\\')
+          )
+        )`,
+      );
+      params.push(token, token, like, like);
+    } else {
+      const like = `%${escapeLikePattern(token)}%`;
+      where.push("(title_lc LIKE ? ESCAPE '\\' OR text_lc LIKE ? ESCAPE '\\')");
+      params.push(like, like);
+    }
   }
   if (tag) {
     where.push("doc_key IN (SELECT doc_key FROM doc_tags WHERE tag = ?)");
-    params.push(tag);
+    params.push(tag.toLowerCase());
   }
   const whereSql = where.length ? ` WHERE ${where.join(" AND ")}` : "";
 
