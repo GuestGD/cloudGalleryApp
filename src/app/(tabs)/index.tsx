@@ -6,7 +6,7 @@ import * as LegacyFS from "expo-file-system/legacy";
 import { Image } from "expo-image";
 import * as IntentLauncher from "expo-intent-launcher";
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -63,6 +63,13 @@ import {
   subscribeActiveUploads,
   uploadLocalMediaItem,
 } from "../../lib/upload";
+import {
+  ensureVideoThumbnailForLocalFile,
+  getCachedVideoThumbUri,
+  initVideoThumbnailCache,
+  makeLocalVideoThumbKey,
+  subscribeVideoThumb,
+} from "../../lib/videoThumbnail";
 import { setViewerSession } from "../../lib/viewerStore";
 import { FloodControlError, formatBytes } from "../../lib/vk";
 
@@ -340,6 +347,66 @@ function isInCloud(index: CloudMatchIndex, item: MediaEntry): boolean {
   );
 }
 
+const LocalVideoThumb = memo(function LocalVideoThumb({
+  uri,
+  name,
+  size,
+  mtimeSec,
+}: {
+  uri: string;
+  name: string;
+  size: number;
+  mtimeSec: number;
+}) {
+  const cacheKey = makeLocalVideoThumbKey(uri, size, mtimeSec);
+  const [asyncThumb, setAsyncThumb] = useState<{
+    key: string;
+    uri: string;
+  } | null>(null);
+  const [failedState, setFailedState] = useState<{
+    key: string;
+    uri: string;
+  } | null>(null);
+
+  const thumbUri =
+    getCachedVideoThumbUri(cacheKey) ??
+    (asyncThumb?.key === cacheKey ? asyncThumb.uri : null);
+  const failed =
+    failedState?.key === cacheKey && failedState.uri === thumbUri;
+
+  useEffect(() => {
+    const unsub = subscribeVideoThumb(cacheKey, (nextUri) => {
+      setAsyncThumb({ key: cacheKey, uri: nextUri });
+    });
+    if (!getCachedVideoThumbUri(cacheKey)) {
+      void ensureVideoThumbnailForLocalFile(uri, cacheKey);
+    }
+    return unsub;
+  }, [uri, cacheKey]);
+
+  if (thumbUri && !failed) {
+    return (
+      <Image
+        source={{ uri: thumbUri }}
+        recyclingKey={uri}
+        cachePolicy="memory-disk"
+        style={styles.thumb}
+        contentFit="cover"
+        onError={() => setFailedState({ key: cacheKey, uri: thumbUri })}
+      />
+    );
+  }
+
+  return (
+    <View style={styles.videoPlaceholder}>
+      <Ionicons name="videocam" size={28} color="#6f86a6" />
+      <Text style={styles.videoName} numberOfLines={2}>
+        {name}
+      </Text>
+    </View>
+  );
+});
+
 export default function DeviceTabScreen() {
   const router = useRouter();
   const { width } = useWindowDimensions();
@@ -441,6 +508,7 @@ export default function DeviceTabScreen() {
 
   useEffect(() => {
     mountedRef.current = true;
+    void initVideoThumbnailCache();
     return () => {
       mountedRef.current = false;
     };
@@ -1283,12 +1351,12 @@ export default function DeviceTabScreen() {
         >
           <View style={[styles.tile, isSelected && styles.tileSelected]}>
             {item.isVideo ? (
-              <View style={styles.videoPlaceholder}>
-                <Ionicons name="videocam" size={28} color="#6f86a6" />
-                <Text style={styles.videoName} numberOfLines={2}>
-                  {item.name}
-                </Text>
-              </View>
+              <LocalVideoThumb
+                uri={item.uri}
+                name={item.name}
+                size={item.size}
+                mtimeSec={item.mtimeSec}
+              />
             ) : (
               <Image
                 source={{ uri: item.uri }}

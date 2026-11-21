@@ -1,0 +1,1 @@
+E:\GitHub\CloudGalleryApp\modules\video-thumb\android\src\main\java\expo\modules\videothumb\VideoThumbModule.kt

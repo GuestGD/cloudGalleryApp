@@ -26,6 +26,7 @@ import {
   saveCloudDownload,
   updateCloudDocUrls,
 } from "./db";
+import { ensureVideoThumbnailForLocalFile } from "./videoThumbnail";
 import { normalizeVkUrl, refreshDocUrl } from "./vk";
 
 export const VK_CLOUD_DIR = "file:///storage/emulated/0/Pictures/vkCloud";
@@ -905,6 +906,9 @@ async function runDownloadDocToVkCloud(
         if (__DEV__) {
           console.warn("saveCloudDownload failed:", e);
         }
+      }
+      if (VIDEO_SET.has(effectiveExt)) {
+        void ensureVideoThumbnailForLocalFile(saved.localUri, docKey);
       }
     }
 

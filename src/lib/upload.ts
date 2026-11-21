@@ -20,6 +20,7 @@ import {
   normalizeLocalUri,
   toFileUri,
 } from "./localUri";
+import { ensureVideoThumbnailForLocalFile } from "./videoThumbnail";
 import {
   buildDocMessage,
   docEternalUrl,
@@ -546,6 +547,13 @@ export async function uploadLocalMediaItem(
         }
       }
       await upsertCloudDoc(docToCloudDoc(savedDoc, msgId, text));
+
+      if (VIDEO_EXTS.has(item.ext.toLowerCase())) {
+        const uploadedDocKey = `doc${savedDoc.owner_id}_${savedDoc.id}`;
+        try {
+          await ensureVideoThumbnailForLocalFile(item.uri, uploadedDocKey);
+        } catch {}
+      }
     }
 
     const alreadyInUploadedDir =
