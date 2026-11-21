@@ -906,22 +906,24 @@ export default function DeviceTabScreen() {
     });
   }, []);
 
-  const selectTop10NotInCloud = () => {
+  const selectNext10 = useCallback(() => {
     if (uploading || uploadingRef.current) return;
-    const bySize = [...media]
-      .filter(
-        (m) =>
-          !isInCloud(cloudMatch, m) && !uploadingUris.has(localUriKey(m.uri)),
-      )
-      .sort((a, b) => b.size - a.size)
-      .slice(0, 10);
-    if (!bySize.length) {
-      Alert.alert("Готово", "Все медиа в этой папке уже есть в облаке.");
-      return;
-    }
+    const candidates = sortedMedia.filter(
+      (m) => !uploadingUris.has(localUriKey(m.uri)),
+    );
+    if (!candidates.length) return;
+
     setSelectMode(true);
-    setSelected(new Set(bySize.map((x) => x.uri)));
-  };
+    setSelected((prev) => {
+      const nextBatch = candidates
+        .filter((m) => !prev.has(m.uri))
+        .slice(0, 10);
+      if (!nextBatch.length) return prev;
+      const next = new Set(prev);
+      for (const item of nextBatch) next.add(item.uri);
+      return next;
+    });
+  }, [sortedMedia, uploading, uploadingUris]);
 
   const openMediaViewer = useCallback(
     (index: number) => {
@@ -1388,11 +1390,11 @@ export default function DeviceTabScreen() {
         </Pressable>
         <Pressable
           style={[styles.iconBtn, uploading && { opacity: 0.5 }]}
-          onPress={selectTop10NotInCloud}
+          onPress={selectNext10}
           disabled={uploading}
         >
           <Ionicons name="checkmark-done" size={16} color="#7cc4ff" />
-          <Text style={styles.sortTxt}>Топ 10</Text>
+          <Text style={styles.sortTxt}>+10</Text>
         </Pressable>
       </View>
 
