@@ -594,6 +594,15 @@ export async function getTopCloudTags(limit = 20): Promise<CloudTagCount[]> {
   return rows.map((r) => ({ tag: r.tag, count: Number(r.count) }));
 }
 
+/** Все теги облака с количеством документов, отсортированные по частоте и имени. */
+export async function getAllCloudTags(): Promise<CloudTagCount[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ tag: string; count: number }>(
+    "SELECT tag, COUNT(*) AS count FROM doc_tags GROUP BY tag ORDER BY count DESC, tag ASC",
+  );
+  return rows.map((r) => ({ tag: r.tag, count: Number(r.count) }));
+}
+
 /** Экранирует спецсимволы LIKE, чтобы поиск по «%» и «_» был буквальным. */
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (m) => `\\${m}`);

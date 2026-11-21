@@ -37,6 +37,7 @@ import {
   getMaxCloudMsgId,
   getStaleCloudDocs,
   getTopCloudTags,
+  getAllCloudTags,
   loadSettings,
   queryCloudDocs,
   replaceCloudDocs,
@@ -46,6 +47,7 @@ import {
   type CloudDocsSortField,
   type CloudTagCount,
 } from "../../lib/db";
+import TagsModal from "../../components/TagsModal";
 import SortMenuModal, {
   formatSortButtonLabel,
   type SortAnchor,
@@ -74,7 +76,7 @@ import {
 
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 const PHOTO_EXTS = new Set(["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"]);
-const TAGS_LIMIT = 20;
+const TAGS_LIMIT = 10;
 /** Задержка поиска: SQL-запрос не выполняется на каждый символ (P-04). */
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -359,6 +361,9 @@ export default function CloudScreen() {
   const [sortDir, setSortDir] = useState<SortDirection>("desc");
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [sortAnchor, setSortAnchor] = useState<SortAnchor | null>(null);
+  const [tagsModalOpen, setTagsModalOpen] = useState(false);
+  const [allTags, setAllTags] = useState<CloudTagCount[]>([]);
+  const [allTagsLoading, setAllTagsLoading] = useState(false);
   const sortBtnRef = useRef<ViewInstance | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [progressText, setProgressText] = useState("");
@@ -860,6 +865,25 @@ export default function CloudScreen() {
     [query],
   );
 
+  const handleOpenTagsModal = useCallback(async () => {
+    setTagsModalOpen(true);
+    setAllTagsLoading(true);
+    try {
+      const rows = await getAllCloudTags();
+      if (mountedRef.current) setAllTags(rows);
+    } catch (error) {
+      if (__DEV__) {
+        console.warn("getAllCloudTags failed:", error);
+      }
+    } finally {
+      if (mountedRef.current) setAllTagsLoading(false);
+    }
+  }, []);
+
+  const handleCloseTagsModal = useCallback(() => {
+    setTagsModalOpen(false);
+  }, []);
+
   const selectedItems = useMemo(
     () => docs.filter((d) => selectedKeys.has(d.doc_key)),
     [docs, selectedKeys],
@@ -1267,33 +1291,39 @@ export default function CloudScreen() {
         ) : null}
       </View>
 
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={styles.tagsBar}
-        contentContainerStyle={styles.tagsContent}
-      >
-        <Pressable
-          style={[styles.chip, isAllSelected && styles.chipActive]}
-          onPress={handleSelectAllTags}
+      <View style={styles.tagsRow}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.tagsBar}
+          contentContainerStyle={styles.tagsContent}
         >
-          <Text style={styles.chipText}>Все ({allCount})</Text>
+          <Pressable
+            style={[styles.chip, isAllSelected && styles.chipActive]}
+            onPress={handleSelectAllTags}
+          >
+            <Text style={styles.chipText}>Все ({allCount})</Text>
+          </Pressable>
+          {availableTags.map(({ tag, count }) => {
+            const isSelected = selectedTags.has(tag.toLowerCase());
+            return (
+              <Pressable
+                key={tag}
+                style={[styles.chip, isSelected && styles.chipActive]}
+                onPress={() => handleToggleTag(tag)}
+              >
+                <Text style={styles.chipText}>
+                  {tag} ({count})
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+        <Pressable style={styles.allTagsBtn} onPress={handleOpenTagsModal}>
+          <Ionicons name="pricetags-outline" size={14} color="#7cc4ff" />
+          <Text style={styles.allTagsBtnText}>Все теги</Text>
         </Pressable>
-        {availableTags.map(({ tag, count }) => {
-          const isSelected = selectedTags.has(tag.toLowerCase());
-          return (
-            <Pressable
-              key={tag}
-              style={[styles.chip, isSelected && styles.chipActive]}
-              onPress={() => handleToggleTag(tag)}
-            >
-              <Text style={styles.chipText}>
-                {tag} ({count})
-              </Text>
-            </Pressable>
-          );
-        })}
-      </ScrollView>
+      </View>
 
       <View style={styles.statsRow}>
         <Text style={styles.stats}>
@@ -1426,6 +1456,17 @@ export default function CloudScreen() {
         onChangeSort={handleChangeSort}
         onClose={() => setSortMenuOpen(false)}
       />
+
+      <TagsModal
+        visible={tagsModalOpen}
+        tags={allTags}
+        loading={allTagsLoading}
+        selectedTags={selectedTags}
+        isAllSelected={isAllSelected}
+        onToggleTag={handleToggleTag}
+        onClearAll={handleSelectAllTags}
+        onClose={handleCloseTagsModal}
+      />
     </View>
   );
 }
@@ -1463,8 +1504,31 @@ const styles = StyleSheet.create({
     padding: 9,
     borderRadius: 8,
   },
-  tagsBar: { maxHeight: 40 },
-  tagsContent: { paddingHorizontal: 8, gap: 6, alignItems: "center" },
+  tagsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: 40,
+    paddingRight: 8,
+    gap: 6,
+  },
+  tagsBar: { flex: 1 },
+  tagsContent: { paddingLeft: 8, paddingRight: 4, gap: 6, alignItems: "center" },
+  allTagsBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    backgroundColor: "#1e2633",
+    borderWidth: 1,
+    borderColor: "#2f3a4d",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 16,
+  },
+  allTagsBtnText: {
+    color: "#7cc4ff",
+    fontSize: 12,
+    fontWeight: "600",
+  },
   chip: {
     backgroundColor: "#1a212d",
     paddingHorizontal: 10,
