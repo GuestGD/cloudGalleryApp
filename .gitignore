@@ -48,3 +48,6 @@ diff.txt
 plugins.txt
 
 nul
+
+modules/*/android/build/
+modules/*/android/.gradle/

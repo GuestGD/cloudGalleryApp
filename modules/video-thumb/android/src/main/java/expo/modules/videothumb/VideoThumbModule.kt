@@ -42,13 +42,13 @@ class VideoThumbModule : Module() {
       }
     }
 
-    AsyncFunction("pruneThumbnailCacheAsync") Coroutine {
-      withContext(thumbDispatcher) {
-        val ctx = appContext.reactContext ?: return@withContext
-        val dir = File(ctx.cacheDir, THUMBS_DIR_NAME)
-        if (dir.exists()) pruneCacheIfNeeded(dir)
-      }
-    }
+    AsyncFunction("pruneThumbnailCacheAsync") {
+          val ctx = appContext.reactContext
+          if (ctx != null) {
+            val dir = File(ctx.cacheDir, THUMBS_DIR_NAME)
+            if (dir.exists()) pruneCacheIfNeeded(dir)
+          }
+        }
 
     OnDestroy {
       thumbExecutor.shutdownNow()
