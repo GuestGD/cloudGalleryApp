@@ -30,22 +30,23 @@ import { scheduleOnRN } from "react-native-worklets";
 import {
   countCloudDocsByMsgId,
   getCloudDocKeysByMsgId,
-  getCloudDownload,
   loadSettings,
   removeCloudDocByDocKey,
   removeLocalCloudLink,
   updateCloudDocUrls,
 } from "../lib/db";
 import {
+  deleteCloudDocsFromDevice,
   deleteDownloaded,
   deleteLocalMediaFiles,
   downloadCloudDoc,
   downloadDocToVkCloud,
   ensureDownloadPermission,
-  isDocDownloaded,
+  getDocDeviceStatus,
   isDocDownloading,
   subscribeDocDownload,
   VK_CLOUD_DIR,
+  type DocDeviceStatus,
 } from "../lib/downloads";
 import { extFromName, getSafeDownloadName } from "../lib/downloadName";
 import {
@@ -716,7 +717,11 @@ export default function ViewerScreen() {
   // из другого окна просмотра после возврата на вкладку «Устройство»).
   const [currentIsUploading, setCurrentIsUploading] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
-  const [isDownloaded, setIsDownloaded] = useState(false);
+  const [deviceStatus, setDeviceStatus] = useState<DocDeviceStatus>({
+    onDevice: false,
+    inVkCloud: false,
+    localUri: null,
+  });
   const mountedRef = useRef(true);
   const [showInfo, setShowInfo] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<{
@@ -811,7 +816,7 @@ export default function ViewerScreen() {
     const resolveSourceAndStatus = async () => {
       if (!current) {
         if (!cancelled) {
-          setIsDownloaded(false);
+          setDeviceStatus({ onDevice: false, inVkCloud: false, localUri: null });
           setDownloading(false);
           setDownloadPct(0);
         }
@@ -820,30 +825,34 @@ export default function ViewerScreen() {
       if (current.isLocal || !current.docKey) {
         if (!cancelled) {
           setResolvedIfChanged(current.url);
-          setIsDownloaded(false);
+          setDeviceStatus({ onDevice: false, inVkCloud: false, localUri: null });
           setDownloading(false);
           setDownloadPct(0);
         }
         return;
       }
-      let downloaded = false;
+      let status: DocDeviceStatus = {
+        onDevice: false,
+        inVkCloud: false,
+        localUri: null,
+      };
       let downloading = false;
       try {
-        downloaded = await isDocDownloaded(current.docKey);
+        status = await getDocDeviceStatus(current.docKey);
         downloading = isDocDownloading(current.docKey);
       } catch {
-        downloaded = false;
+        status = { onDevice: false, inVkCloud: false, localUri: null };
         downloading = false;
       }
       // Локальная копия (file://) приоритетнее временной ссылки VK, которая
       // может протухнуть или выдавать редирект/ошибку в expo-image.
-      const local = current.localUri;
-      const target = downloaded && local ? local : current.url;
+      const local = status.localUri ?? current.localUri;
+      const target = status.onDevice && local ? local : current.url;
       if (!cancelled) {
         setResolvedIfChanged(target);
-        setIsDownloaded(downloaded);
+        setDeviceStatus(status);
         setDownloading(downloading);
-        if (!downloaded && !downloading) setDownloadPct(0);
+        if (!status.onDevice && !downloading) setDownloadPct(0);
       }
     };
 
@@ -871,25 +880,21 @@ export default function ViewerScreen() {
           if (!cancelled) {
             setDownloading(true);
             setDownloadPct(Math.round(frac * 100));
-            setIsDownloaded(false);
           }
         },
-        (ok, errorMessage) => {
+        (ok) => {
           if (!cancelled) {
             setDownloading(false);
             setDownloadPct(ok ? 100 : 0);
-            if (ok) {
-              setIsDownloaded(true);
-              if (current.localUri) {
-                const localUri = current.localUri;
-                setResolvedUrls((prev) => {
-                  const next: Record<string, string> = { ...prev };
-                  next[currentKey] = localUri;
-                  return next;
-                });
-              }
-            } else {
-              setIsDownloaded(false);
+            if (ok && current.docKey) {
+              void getDocDeviceStatus(current.docKey).then((status) => {
+                if (cancelled) return;
+                setDeviceStatus(status);
+                if (status.localUri) {
+                  const localUri = status.localUri;
+                  setResolvedUrls((prev) => ({ ...prev, [currentKey]: localUri }));
+                }
+              });
             }
           }
         },
@@ -1084,7 +1089,7 @@ export default function ViewerScreen() {
     // Модульный реестр уже дедуплицирует загрузки по docKey, но дублирующий
     // тап не должен сбрасывать UI-прогресс фоновой загрузки.
     if (
-      isDownloaded ||
+      deviceStatus.onDevice ||
       (current.docKey && isDocDownloading(current.docKey))
     ) {
       return;
@@ -1129,7 +1134,21 @@ export default function ViewerScreen() {
         });
       }
       if (!mountedRef.current) return;
-      setIsDownloaded(true);
+      const status = current.docKey
+        ? await getDocDeviceStatus(current.docKey)
+        : { onDevice: true, inVkCloud: true, localUri: null };
+      if (!mountedRef.current) return;
+      setDeviceStatus(status);
+      if (status.localUri && current.docKey) {
+        const localUri = status.localUri;
+        const next = itemsRef.current.map((it) =>
+          it.docKey === current.docKey ? { ...it, localUri } : it,
+        );
+        itemsRef.current = next;
+        setItems(next);
+        setViewerItems(next);
+        setResolvedUrls((prev) => ({ ...prev, [currentKey]: localUri }));
+      }
     } catch (e: any) {
       if (!mountedRef.current) return;
       Alert.alert("Ошибка скачивания", e?.message ?? String(e));
@@ -1149,13 +1168,27 @@ export default function ViewerScreen() {
       );
       return;
     }
+    const docKey = current.docKey;
+    const targetUrl = current.url;
+    const targetKey = currentKey;
     if (!mountedRef.current) return;
     setDeletingLocal(true);
     try {
-      // Удаляем ровно эту локальную копию по doc_key (B-02).
-      const res = await deleteDownloaded([{ docKey: current.docKey }]);
+      // Удаляем все локальные копии этого doc_key (и vkCloud, и local_cloud).
+      const res = await deleteCloudDocsFromDevice([docKey]);
       if (!mountedRef.current) return;
-      setIsDownloaded(await isDocDownloaded(current.docKey));
+      const status = await getDocDeviceStatus(docKey);
+      if (!mountedRef.current) return;
+      setDeviceStatus(status);
+      if (!status.onDevice) {
+        const next = itemsRef.current.map((it) =>
+          it.docKey === docKey ? { ...it, localUri: undefined } : it,
+        );
+        itemsRef.current = next;
+        setItems(next);
+        setViewerItems(next);
+        setResolvedUrls((prev) => ({ ...prev, [targetKey]: targetUrl }));
+      }
       if (res.failed > 0) {
         Alert.alert("Ошибка", "Не удалось удалить файл с устройства.");
       }
@@ -1415,16 +1448,17 @@ export default function ViewerScreen() {
         // Облачный файл: отдаём уже скачанную копию — без лишнего трафика.
         let localUri: string | null = null;
         if (item.docKey) {
-          const row = await getCloudDownload(item.docKey);
+          const status = await getDocDeviceStatus(item.docKey);
           if (
-            row?.local_uri &&
-            row.local_uri.startsWith("file://") &&
-            (await fileExistsAsync(row.local_uri))
+            status.onDevice &&
+            status.localUri &&
+            status.localUri.startsWith("file://") &&
+            (await fileExistsAsync(status.localUri))
           ) {
-            // Скачанная копия облака: копируем во временную папку под
-            // безопасным именем, чтобы FileProvider гарантированно отдавал
-            // файл, в т.ч. из Pictures/vkCloud и с именами на # / %.
-            localUri = await copyToShareTmp(toFileUri(row.local_uri), safeName);
+            localUri = await copyToShareTmp(
+              toFileUri(status.localUri),
+              safeName,
+            );
           }
         }
         if (!localUri) {
@@ -1711,10 +1745,14 @@ export default function ViewerScreen() {
         <Text style={styles.meta} numberOfLines={2}>
           {current.title} · {formatBytes(current.size)}
         </Text>
-        {!current.isLocal && isDownloaded ? (
+        {!current.isLocal && deviceStatus.onDevice ? (
           <View style={styles.savedRow}>
             <Ionicons name="checkmark-circle" size={15} color="#4cd97b" />
-            <Text style={styles.savedTxt}>Скачано в Pictures/vkCloud</Text>
+            <Text style={styles.savedTxt}>
+              {deviceStatus.inVkCloud
+                ? "Скачано в Pictures/vkCloud"
+                : "Есть на устройстве"}
+            </Text>
           </View>
         ) : null}
         {current.isLocal ? (
@@ -1741,7 +1779,7 @@ export default function ViewerScreen() {
           )
         ) : (
           <View style={styles.actions}>
-            {isDownloaded ? (
+            {deviceStatus.onDevice ? (
               <Pressable
                 style={[
                   styles.btnDeleteLocal,
@@ -1845,8 +1883,8 @@ export default function ViewerScreen() {
               <Text style={styles.modalValue}>
                 {current.msgId || current.inCloud
                   ? "Загружено в облако"
-                  : isDownloaded
-                    ? "Скачано из облака"
+                  : deviceStatus.onDevice
+                    ? "Есть на устройстве"
                     : "Локальный файл"}
               </Text>
             </View>

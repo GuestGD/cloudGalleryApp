@@ -17,12 +17,16 @@ import {
 } from "./localUri";
 import {
   CloudDownloadRow,
+  getCloudDocNameIndex,
+  getCloudDocSizeIndex,
   getCloudDownload,
   getCloudDownloadByName,
   getCloudDownloadByUri,
   getCloudDownloads,
+  getUploadedLocalMap,
   loadSettings,
   removeCloudDownload,
+  removeLocalCloudLink,
   saveCloudDownload,
   updateCloudDocUrls,
 } from "./db";
@@ -218,21 +222,30 @@ export async function isDocDownloaded(docKey: string): Promise<boolean> {
  * Используется вместо сопоставления по имени файла (B-02).
  */
 export async function getDownloadedDocKeys(): Promise<Set<string>> {
+  await reconcileVkCloudDownloads();
   const rows = await getCloudDownloads();
   const keys = new Set<string>();
   const ghosts: string[] = [];
-  // Проверяем существование копий пачками, чтобы не блокировать JS-поток
-  // синхронными stat() на большой библиотеке.
+
+  // Проверяем, есть ли реальный доступ к хранилищу, прежде чем чистить БД:
+  // без прав на Android 11+ getInfoAsync возвращает exists=false и стёр бы
+  // все записи о реально существующих файлах.
+  let canPurgeGhosts = true;
+  if (Platform.OS === "android") {
+    const [writable, mediaPerm] = await Promise.all([
+      canWriteToVkCloudDir(),
+      canReadMediaLibrary(),
+    ]);
+    canPurgeGhosts = writable || mediaPerm;
+  }
+
   await runPool(rows, 16, async (row) => {
     const status = await localCopyStatusAsync(row);
     if (status === "present") {
       keys.add(row.doc_key);
-    } else if (status === "missing") {
+    } else if (status === "missing" && canPurgeGhosts) {
       ghosts.push(row.doc_key);
     }
-    // status === "error": состояние копии неизвестно (ошибка доступа/ФС).
-    // Такую запись нельзя считать «призраком» и удалять — иначе при сбое
-    // чтения пропадёт учёт скачанного файла (S-08).
   });
   for (const key of ghosts) {
     try {
@@ -244,6 +257,258 @@ export async function getDownloadedDocKeys(): Promise<Set<string>> {
     }
   }
   return keys;
+}
+
+const RECONCILE_STAMP_RE = /_\d{8}_\d{6}(?=\.[^.]+$|$)/;
+const RECONCILE_DOC_SUFFIX_RE = /_doc_?-?\d+_\d+(?=\.[^.]+$|$)/i;
+
+function vkCloudNameCandidates(name: string): string[] {
+  const out: string[] = [];
+  let current = String(name ?? "").toLowerCase();
+  for (let i = 0; i < 4; i++) {
+    if (!out.includes(current)) out.push(current);
+    const next = current
+      .replace(RECONCILE_STAMP_RE, "")
+      .replace(RECONCILE_DOC_SUFFIX_RE, "");
+    if (next === current) break;
+    current = next;
+  }
+  return out;
+}
+
+function readEntrySizeSync(entry: File): number | null {
+  const size = (entry as unknown as { size?: unknown }).size;
+  return typeof size === "number" && Number.isFinite(size) ? Math.max(0, size) : null;
+}
+
+export async function reconcileVkCloudDownloads(): Promise<void> {
+  try {
+    const dir = new Directory(VK_CLOUD_DIR);
+    if (!dir.exists) return;
+
+    const entries = dir.list().filter((e): e is File => e instanceof File);
+    if (!entries.length) return;
+
+    const existingRows = await getCloudDownloads();
+    const trackedUris = new Set(
+      existingRows.map((r) => localUriKey(r.local_uri)).filter(Boolean),
+    );
+    const trackedDocKeys = new Set(existingRows.map((r) => r.doc_key));
+
+    const untracked = entries.filter(
+      (e) => !trackedUris.has(localUriKey(e.uri)),
+    );
+    if (!untracked.length) return;
+
+    const [nameIndex, sizeIndex] = await Promise.all([
+      getCloudDocNameIndex(),
+      getCloudDocSizeIndex(),
+    ]);
+    if (!nameIndex.size && !sizeIndex.size) return;
+
+    for (const file of untracked) {
+      let size = readEntrySizeSync(file);
+      if (size === null) {
+        try {
+          const info = await LegacyFS.getInfoAsync(file.uri);
+          size = info.exists ? Number(info.size ?? 0) : 0;
+        } catch {
+          size = 0;
+        }
+      }
+      if (size <= 0) continue;
+
+      let match: { docKey: string; msgId: number } | undefined;
+      for (const candidate of vkCloudNameCandidates(file.name)) {
+        match = nameIndex.get(`${candidate}|${size}`);
+        if (match) break;
+      }
+      if (!match) {
+        match = sizeIndex.get(size) ?? undefined;
+      }
+      if (!match || trackedDocKeys.has(match.docKey)) continue;
+
+      trackedDocKeys.add(match.docKey);
+      await saveCloudDownload({
+        doc_key: match.docKey,
+        local_uri: normalizeLocalUri(file.uri),
+        asset_id: null,
+        file_name: file.name,
+        downloaded_at: Math.floor(Date.now() / 1000),
+      });
+    }
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("reconcileVkCloudDownloads failed:", error);
+    }
+  }
+}
+
+export interface DeviceCloudCopy {
+  docKey: string;
+  /** Предпочтительный локальный URI (сначала vkCloud, иначе local_cloud). */
+  preferredUri: string;
+  /** Есть ли скачанная копия в Pictures/vkCloud. */
+  inVkCloud: boolean;
+  /** Локальные пути из local_cloud (DCIM/Camera, Pictures и т.д.). */
+  localPaths: string[];
+}
+
+export interface DocDeviceStatus {
+  onDevice: boolean;
+  inVkCloud: boolean;
+  localUri: string | null;
+}
+
+/**
+ * Единая карта всех облачных документов, которые физически есть на устройстве:
+ * либо скачаны в Pictures/vkCloud (`cloud_downloads`), либо выгружены с
+ * устройства и всё ещё лежат в своей исходной папке (`local_cloud`).
+ */
+export async function getDeviceCloudCopies(): Promise<
+  Map<string, DeviceCloudCopy>
+> {
+  const dlKeys = await getDownloadedDocKeys();
+  const [dlRows, uploadedMap] = await Promise.all([
+    getCloudDownloads(),
+    getUploadedLocalMap(),
+  ]);
+
+  const map = new Map<string, DeviceCloudCopy>();
+  for (const row of dlRows) {
+    if (!dlKeys.has(row.doc_key)) continue;
+    const uri = normalizeLocalUri(row.local_uri ?? "");
+    const preferredUri = uri.startsWith(FILE_SCHEME)
+      ? toFileUri(uri)
+      : row.local_uri;
+    map.set(row.doc_key, {
+      docKey: row.doc_key,
+      preferredUri,
+      inVkCloud: true,
+      localPaths: [],
+    });
+  }
+
+  const uploadedEntries = Array.from(uploadedMap.entries());
+  await runPool(uploadedEntries, 16, async ([localPath, ref]) => {
+    if (!ref.docKey) return;
+    const fileUri = toFileUri(localPath);
+    try {
+      const info = await LegacyFS.getInfoAsync(fileUri);
+      if (!info.exists) return;
+      if (ref.size > 0 && info.size != null && Number(info.size) !== ref.size) {
+        return;
+      }
+      const existing = map.get(ref.docKey);
+      if (existing) {
+        existing.localPaths.push(fileUri);
+        if (!existing.preferredUri) existing.preferredUri = fileUri;
+      } else {
+        map.set(ref.docKey, {
+          docKey: ref.docKey,
+          preferredUri: fileUri,
+          inVkCloud: false,
+          localPaths: [fileUri],
+        });
+      }
+    } catch {}
+  });
+
+  return map;
+}
+
+/**
+ * Статус одного документа на устройстве (для экрана просмотра `viewer.tsx`).
+ */
+export async function getDocDeviceStatus(
+  docKey: string,
+): Promise<DocDeviceStatus> {
+  if (!docKey) return { onDevice: false, inVkCloud: false, localUri: null };
+
+  const dlRow = await getCloudDownload(docKey);
+  if (dlRow && (await localCopyExistsAsync(dlRow))) {
+    const uri = normalizeLocalUri(dlRow.local_uri ?? "");
+    return {
+      onDevice: true,
+      inVkCloud: true,
+      localUri: uri.startsWith(FILE_SCHEME) ? toFileUri(uri) : dlRow.local_uri,
+    };
+  }
+
+  const uploadedMap = await getUploadedLocalMap();
+  for (const [localPath, ref] of uploadedMap) {
+    if (ref.docKey !== docKey) continue;
+    const fileUri = toFileUri(localPath);
+    try {
+      const info = await LegacyFS.getInfoAsync(fileUri);
+      if (!info.exists) continue;
+      if (ref.size > 0 && info.size != null && Number(info.size) !== ref.size) {
+        continue;
+      }
+      return {
+        onDevice: true,
+        inVkCloud: false,
+        localUri: fileUri,
+      };
+    } catch {}
+  }
+
+  return { onDevice: false, inVkCloud: false, localUri: null };
+}
+
+/**
+ * Удаляет ВСЕ локальные копии указанных doc_key с устройства:
+ * и скачанные в Pictures/vkCloud (`cloud_downloads`), и исходные файлы
+ * из папок устройства (`local_cloud`, например Pictures/DCIM).
+ */
+export async function deleteCloudDocsFromDevice(
+  docKeys: string[],
+): Promise<{ deleted: number; failed: number }> {
+  const uniqueKeys = Array.from(new Set(docKeys.filter(Boolean)));
+  if (!uniqueKeys.length) return { deleted: 0, failed: 0 };
+
+  const before = await getDeviceCloudCopies();
+  const keySet = new Set(uniqueKeys);
+
+  // 1. Удаляем копии из Pictures/vkCloud (cloud_downloads)
+  const dlTargets: DeleteDownloadTarget[] = [];
+  for (const key of uniqueKeys) {
+    const copy = before.get(key);
+    if (copy?.inVkCloud) dlTargets.push({ docKey: key });
+  }
+  if (dlTargets.length) {
+    await deleteDownloaded(dlTargets);
+  }
+
+  // 2. Удаляем исходные локальные файлы из local_cloud (Pictures, DCIM и т.д.)
+  const uploadedMap = await getUploadedLocalMap();
+  const localPaths: string[] = [];
+  for (const [localPath, ref] of uploadedMap) {
+    if (keySet.has(ref.docKey)) {
+      localPaths.push(toFileUri(localPath));
+    }
+  }
+  if (localPaths.length) {
+    await deleteLocalMediaFiles(localPaths);
+    for (const path of localPaths) {
+      try {
+        if (!(await fileExistsAsync(path))) {
+          await removeLocalCloudLink(path);
+        }
+      } catch {}
+    }
+  }
+
+  // 3. Честный итог по факту отсутствия копий
+  const after = await getDeviceCloudCopies();
+  let deleted = 0;
+  let failed = 0;
+  for (const key of uniqueKeys) {
+    if (!before.has(key)) continue;
+    if (after.has(key)) failed++;
+    else deleted++;
+  }
+  return { deleted, failed };
 }
 
 /** Результат проверки локальной копии: важно отличать «нет файла» от ошибки ФС. */
@@ -1094,13 +1359,13 @@ export async function deleteDownloaded(
     }
   }
 
-  await runPool(
-    existing.filter((r) => !r.asset_id),
-    16,
-    async (row) => {
-      if (row.local_uri) deleteExactFile(row.local_uri);
-    },
-  );
+  const noAssetRows = existing.filter((r) => !r.asset_id && r.local_uri);
+  const noAssetFileUris = noAssetRows
+    .map((r) => r.local_uri)
+    .filter((u) => toFileUri(u).startsWith(FILE_SCHEME));
+  if (noAssetFileUris.length) {
+    await deleteLocalMediaFiles(noAssetFileUris);
+  }
 
   // 3. Запись учёта живёт, только пока копия реально есть на устройстве:
   //    если пользователь отклонил диалог, строка остаётся и считается ошибкой.
