@@ -10,10 +10,8 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
-  View,
 } from "react-native";
 import {
   clearCloudDocs,
@@ -22,13 +20,6 @@ import {
   saveSettings,
 } from "../../lib/db";
 import { detectPeerId, fetchGroupInfo, fetchPeerLabel } from "../../lib/vk";
-
-/** Корни, внутри которых разрешено хранить уже выгруженные файлы (S-01). */
-const ALLOWED_UPLOAD_ROOTS = [
-  "/storage/emulated/0/Pictures",
-  "/storage/emulated/0/DCIM",
-  "/storage/emulated/0/Download",
-];
 
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
 const APP_PACKAGE =
@@ -62,49 +53,10 @@ export function sanitizePeerId(raw: string): string {
   return String(num);
 }
 
-/**
- * Папка для уже загруженных файлов: /sdcard приводится к /storage/emulated/0
- * только в начале пути, лишние слэши схлопываются, сегменты «..»/«.» и пути
- * вне разрешённых корней отклоняются (S-01).
- */
-export function sanitizeUploadedDir(raw: string): string {
-  let path = String(raw ?? "").trim();
-  if (path.startsWith("file://")) path = path.slice("file://".length);
-
-  // /sdcard — симлинк, но заменяем только префикс, а не первое вхождение.
-  path = path.replace(/^\/sdcard(?=\/|$)/, "/storage/emulated/0");
-  path = path.replace(/\/{2,}/g, "/");
-  if (path.length > 1) path = path.replace(/\/+$/, "");
-
-  if (!path.startsWith("/")) {
-    throw new Error("Путь к папке должен быть абсолютным");
-  }
-
-  const segments = path.split("/");
-  if (segments.some((s) => s === ".." || s === ".")) {
-    throw new Error("Путь к папке не должен содержать «..» или «.»");
-  }
-
-  const allowed = ALLOWED_UPLOAD_ROOTS.some(
-    (root) => path === root || path.startsWith(`${root}/`),
-  );
-  if (!allowed) {
-    throw new Error(
-      `Папка должна находиться внутри:\n${ALLOWED_UPLOAD_ROOTS.join("\n")}`,
-    );
-  }
-
-  return path;
-}
-
 export default function SettingsScreen() {
   const [vkToken, setVkToken] = useState("");
   const [groupId, setGroupId] = useState("");
   const [peerId, setPeerId] = useState("");
-  const [uploadedDir, setUploadedDir] = useState(
-    "/storage/emulated/0/Pictures/vkUploaded",
-  );
-  const [moveAfterUpload, setMoveAfterUpload] = useState(true);
   const [jsonInput, setJsonInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadedGroupId, setLoadedGroupId] = useState("");
@@ -115,8 +67,6 @@ export default function SettingsScreen() {
       setVkToken(s.vkToken);
       setGroupId(s.groupId);
       setPeerId(s.peerId);
-      setUploadedDir(s.uploadedDir);
-      setMoveAfterUpload(s.moveAfterUpload);
       setLoadedGroupId(s.groupId);
       setLoadedPeerId(s.peerId);
     });
@@ -156,16 +106,6 @@ export default function SettingsScreen() {
         setPeerId(sanitizePeerId(String(rawPeerId)));
       } catch (e: any) {
         errors.push(`PEER_ID: ${e?.message ?? String(e)}`);
-      }
-    }
-
-    const rawUploadedDir = parsed.UPLOADED_DIR;
-    if (rawUploadedDir !== undefined && String(rawUploadedDir).trim() !== "") {
-      try {
-        setUploadedDir(sanitizeUploadedDir(String(rawUploadedDir)));
-      } catch (e: any) {
-        // Невалидный путь не подставляем: остаётся прежнее значение (S-01).
-        errors.push(`UPLOADED_DIR: ${e?.message ?? String(e)}`);
       }
     }
 
@@ -212,18 +152,15 @@ export default function SettingsScreen() {
     // Ручной ввод проходит ту же проверку, что и импорт JSON (S-01).
     let cleanGroupId: string;
     let cleanPeerId: string;
-    let cleanUploadedDir: string;
     try {
       cleanGroupId = sanitizeGroupId(groupId);
       cleanPeerId = sanitizePeerId(peerId);
-      cleanUploadedDir = sanitizeUploadedDir(uploadedDir);
     } catch (e: any) {
       Alert.alert("Проверь данные", e?.message ?? String(e));
       return;
     }
     // Показываем пользователю нормализованные значения.
     setGroupId(cleanGroupId);
-    setUploadedDir(cleanUploadedDir);
 
     setBusy(true);
     try {
@@ -250,8 +187,6 @@ export default function SettingsScreen() {
         vkToken: cleanToken,
         groupId: cleanGroupId,
         peerId: resolvedPeer,
-        uploadedDir: cleanUploadedDir,
-        moveAfterUpload,
       });
 
       // Открытая группа публикует документы в разделе «Документы» сообщества.
@@ -410,20 +345,6 @@ export default function SettingsScreen() {
         placeholderTextColor="#6b7688"
       />
 
-      <Text style={styles.section}>Файлы на телефоне</Text>
-      <Text style={styles.label}>Папка для уже загруженных файлов</Text>
-      <TextInput
-        style={styles.input}
-        value={uploadedDir}
-        onChangeText={setUploadedDir}
-        placeholderTextColor="#6b7688"
-      />
-
-      <View style={styles.row}>
-        <Text style={styles.label}>Перемещать файл после выгрузки</Text>
-        <Switch value={moveAfterUpload} onValueChange={setMoveAfterUpload} />
-      </View>
-
       <Pressable
         style={[styles.btnPrimary, busy && { opacity: 0.6 }]}
         onPress={handleSaveAndTest}
@@ -455,12 +376,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 14,
-  },
-  row: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginVertical: 6,
   },
   btnPrimary: {
     backgroundColor: "#2d7ff9",

@@ -39,7 +39,6 @@ import {
   getUploadedLocalMap,
   loadSettings,
   removeLocalCloudLink,
-  saveLocalCloudLink,
   type DownloadedLocalRef,
 } from "../../lib/db";
 import {
@@ -59,7 +58,6 @@ import {
   ensureUploadPrivacyConfirmed,
   getActiveUploadsMap,
   markLocalUrisUploading,
-  moveFileToDir,
   subscribeActiveUploads,
   uploadLocalMediaItem,
 } from "../../lib/upload";
@@ -105,12 +103,15 @@ interface MediaEntry {
   isVideo: boolean;
 }
 
+/** Legacy-папка прошлых версий: оставлена только для read-only распознавания. */
+const LEGACY_VK_UPLOADED_DIR = `${ROOT_PATH}/Pictures/vkUploaded`;
+
 const SHORTCUTS = [
   { label: "Корень", path: ROOT_PATH },
   { label: "Camera", path: `${ROOT_PATH}/DCIM/Camera` },
   { label: "Pictures", path: `${ROOT_PATH}/Pictures` },
   { label: "Download", path: `${ROOT_PATH}/Download` },
-  { label: "vkUploaded", path: `${ROOT_PATH}/Pictures/vkUploaded` },
+  { label: "vkCloud", path: `${ROOT_PATH}/Pictures/vkCloud` },
 ];
 
 /** Отдаёт управление UI-потоку при переборе больших папок. */
@@ -230,6 +231,8 @@ function isUploadedLocally(
 
 type CloudCounterpart = { docKey: string; msgId: number };
 
+type CloudFilter = "all" | "not_in_cloud" | "in_cloud";
+
 /** Копии из облака: local_uri → документ (таблица cloud_downloads). */
 type DownloadedLocalMap = Map<string, DownloadedLocalRef>;
 /** Те же копии по фактическому имени файла (URI медиа может не совпадать). */
@@ -253,22 +256,21 @@ interface CloudMatchIndex {
   downloadedByName: DownloadedNameMap;
   cloudNames: CloudNameIndex;
   cloudSizes: CloudSizeIndex;
-  uploadedDir: string;
 }
 
 /**
- * Служебные папки приложения: Pictures/vkCloud (скачанное из облака) и папка
- * выгрузки (по умолчанию Pictures/vkUploaded). Файлы здесь уже были в облаке.
+ * Служебные папки приложения: Pictures/vkCloud (скачанное из облака) и
+ * legacy Pictures/vkUploaded (оставшаяся от прошлых версий).
  */
-function isServiceFolderFile(uri: string, uploadedDir: string): boolean {
+function isServiceFolderFile(uri: string): boolean {
   const path = toLocalPath(uri).replace(/\/+$/, "");
-  const dirs = [VK_CLOUD_DIR, uploadedDir]
+  const dirs = [VK_CLOUD_DIR, LEGACY_VK_UPLOADED_DIR]
     .map((dir) => toLocalPath(dir).replace(/\/+$/, ""))
     .filter(Boolean);
   return dirs.some((dir) => path === dir || path.startsWith(`${dir}/`));
 }
 
-/** Суффикс, который buildUniqueName добавляет при переносе в vkUploaded. */
+/** Суффикс добавлялся при переносе в папку выгрузки прошлых версий. */
 const UPLOADED_NAME_STAMP_RE = /_\d{8}_\d{6}(?=\.[^.]+$|$)/;
 /** Суффикс, который withDocSuffix добавляет при коллизии имён в vkCloud. */
 const DOC_SUFFIX_RE = /_doc_?-?\d+_\d+(?=\.[^.]+$|$)/i;
@@ -300,7 +302,7 @@ function findDownloadedCounterpart(
   index: CloudMatchIndex,
   item: MediaEntry,
 ): CloudCounterpart | null {
-  const byName = isServiceFolderFile(item.uri, index.uploadedDir)
+  const byName = isServiceFolderFile(item.uri)
     ? index.downloadedByName.get(item.name.toLowerCase())
     : undefined;
   const copy =
@@ -325,7 +327,7 @@ function findServiceFolderCounterpart(
   item: MediaEntry,
 ): CloudCounterpart | null {
   if (!index.cloudNames.size && !index.cloudSizes.size) return null;
-  if (!isServiceFolderFile(item.uri, index.uploadedDir)) return null;
+  if (!isServiceFolderFile(item.uri)) return null;
   for (const name of cloudNameCandidates(item.name)) {
     const match = index.cloudNames.get(`${name}|${item.size}`);
     if (match) return match;
@@ -435,15 +437,10 @@ export default function DeviceTabScreen() {
   const [cloudSizeIndex, setCloudSizeIndex] = useState<CloudSizeIndex>(
     new Map(),
   );
-  const [uploadedDir, setUploadedDir] = useState("");
   // Активные выгрузки из единого реестра (lib/upload): canonical URI → прогресс 0..1.
   const [uploadingUris, setUploadingUris] = useState<Map<string, number>>(
     new Map(),
   );
-  const uploadedDirRef = useRef(uploadedDir);
-  useEffect(() => {
-    uploadedDirRef.current = uploadedDir;
-  }, [uploadedDir]);
 
   // Имя файла может отличаться от URI в учёте скачиваний — индексируем копии
   // по фактическому имени, чтобы метка «в облаке» не зависела от формата URI.
@@ -466,19 +463,12 @@ export default function DeviceTabScreen() {
       downloadedByName,
       cloudNames: cloudNameIndex,
       cloudSizes: cloudSizeIndex,
-      uploadedDir,
     }),
-    [
-      uploadedLocal,
-      downloadedLocal,
-      downloadedByName,
-      cloudNameIndex,
-      cloudSizeIndex,
-      uploadedDir,
-    ],
+    [uploadedLocal, downloadedLocal, downloadedByName, cloudNameIndex, cloudSizeIndex],
   );
   const [sortField, setSortField] = useState<SortField>("size");
   const [sortDir, setSortDir] = useState<SortDirection>("desc");
+  const [cloudFilter, setCloudFilter] = useState<CloudFilter>("all");
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [sortAnchor, setSortAnchor] = useState<SortAnchor | null>(null);
   const sortBtnRef = useRef<ViewInstance | null>(null);
@@ -515,19 +505,17 @@ export default function DeviceTabScreen() {
   }, []);
 
   const loadUploadedLocal = useCallback(async () => {
-    const [map, downloaded, cloudNames, cloudSizes, s] = await Promise.all([
+    const [map, downloaded, cloudNames, cloudSizes] = await Promise.all([
       getUploadedLocalMap(),
       getDownloadedLocalMap(),
       getCloudDocNameIndex(),
       getCloudDocSizeIndex(),
-      loadSettings(),
     ]);
     if (!mountedRef.current) return;
     setUploadedLocal(map);
     setDownloadedLocal(downloaded);
     setCloudNameIndex(cloudNames);
     setCloudSizeIndex(cloudSizes);
-    setUploadedDir(s.uploadedDir);
   }, []);
 
   const scanFolder = useCallback(
@@ -732,12 +720,9 @@ export default function DeviceTabScreen() {
       },
       async (info) => {
         // Фоновые одиночные выгрузки обрабатываем только когда не идёт
-        // пакетная выгрузка на этой вкладке (она пересканирует сама).
+        // пакетная выгрузка на этой вкладке (она обновит статусы сама).
         if (!mountedRef.current || uploadingRef.current) return;
-        scanCacheRef.current.delete(currentPathRef.current);
-        scanCacheRef.current.delete(uploadedDirRef.current);
         await loadUploadedLocal();
-        await readFolder(currentPathRef.current, true);
         if (!mountedRef.current) return;
         if (!info.ok && info.error) {
           if (info.error instanceof FloodControlError) {
@@ -754,14 +739,14 @@ export default function DeviceTabScreen() {
             );
           }
         } else if (info.ok) {
-          // Итоговое уведомление после одиночной выгрузки (как при пакетной),
-          // показываем уже после того, как файл переместился из текущей папки.
+          // Итоговое уведомление после одиночной выгрузки показываем уже после
+          // обновления статусов облака.
           Alert.alert("Загрузка завершена", "Загружено: 1\nОшибок: 0");
         }
       },
     );
     return () => unsub();
-  }, [loadUploadedLocal, readFolder]);
+  }, [loadUploadedLocal]);
 
   useFocusEffect(
     useCallback(() => {
@@ -904,18 +889,45 @@ export default function DeviceTabScreen() {
     return list.sort((a, b) => a.name.localeCompare(b.name) * dir);
   }, [media, sortField, sortDir]);
 
+  const { visibleMedia, inCloudCount, notInCloudCount } = useMemo(() => {
+    let inCloud = 0;
+    const filtered: MediaEntry[] = [];
+    for (const item of sortedMedia) {
+      const itemInCloud = isInCloud(cloudMatch, item);
+      if (itemInCloud) inCloud++;
+      if (
+        cloudFilter === "all" ||
+        (cloudFilter === "in_cloud" && itemInCloud) ||
+        (cloudFilter === "not_in_cloud" && !itemInCloud)
+      ) {
+        filtered.push(item);
+      }
+    }
+    return {
+      visibleMedia: filtered,
+      inCloudCount: inCloud,
+      notInCloudCount: sortedMedia.length - inCloud,
+    };
+  }, [sortedMedia, cloudMatch, cloudFilter]);
+
+  const changeCloudFilter = useCallback((next: CloudFilter) => {
+    setCloudFilter(next);
+    setSelectMode(false);
+    setSelected(new Set());
+  }, []);
+
   // Производные списки считаются один раз на изменение выделения (P-14).
   const selectedBytes = useMemo(
     () =>
-      sortedMedia
+      visibleMedia
         .filter((m) => selected.has(m.uri))
         .reduce((acc, m) => acc + m.size, 0),
-    [sortedMedia, selected],
+    [visibleMedia, selected],
   );
 
   const selectedMedia = useMemo(
-    () => sortedMedia.filter((m) => selected.has(m.uri)),
-    [sortedMedia, selected],
+    () => visibleMedia.filter((m) => selected.has(m.uri)),
+    [visibleMedia, selected],
   );
   const toUpload = useMemo(
     () => selectedMedia.filter((m) => !isInCloud(cloudMatch, m)),
@@ -976,7 +988,7 @@ export default function DeviceTabScreen() {
 
   const selectNext10 = useCallback(() => {
     if (uploading || uploadingRef.current) return;
-    const candidates = sortedMedia.filter(
+    const candidates = visibleMedia.filter(
       (m) => !uploadingUris.has(localUriKey(m.uri)),
     );
     if (!candidates.length) return;
@@ -991,12 +1003,12 @@ export default function DeviceTabScreen() {
       for (const item of nextBatch) next.add(item.uri);
       return next;
     });
-  }, [sortedMedia, uploading, uploadingUris]);
+  }, [visibleMedia, uploading, uploadingUris]);
 
   const openMediaViewer = useCallback(
     (index: number) => {
       setViewerSession(
-        sortedMedia.map((m) => ({
+        visibleMedia.map((m) => ({
           url: m.uri,
           title: m.name,
           ext: m.ext,
@@ -1011,7 +1023,7 @@ export default function DeviceTabScreen() {
       );
       router.push("/viewer");
     },
-    [cloudMatch, router, sortedMedia],
+    [cloudMatch, router, visibleMedia],
   );
 
   const handleStopUpload = () => {
@@ -1032,8 +1044,6 @@ export default function DeviceTabScreen() {
       return;
     }
 
-    const alreadyInUploadedDir =
-      currentPath.replace(/\/+$/, "") === s.uploadedDir.replace(/\/+$/, "");
 
     if (!(await ensureUploadPrivacyConfirmed())) return;
 
@@ -1080,36 +1090,9 @@ export default function DeviceTabScreen() {
             // скачанная копия или файл из служебной папки, однозначно
             // найденный в индексе облака. Переносим только файлы с реальной
             // записью local_cloud — у остальных новый путь привязывать не к чему.
-            const ownLink = isUploadedLocally(uploadedLocal, item)
-              ? (uploadedLinkFor(uploadedLocal, item) ?? null)
-              : null;
-            const inCloud = isInCloud(cloudMatch, item);
-            if (inCloud) {
+            if (isInCloud(cloudMatch, item)) {
               skipped++;
               bumpProgress(item.name, " (уже в облаке)");
-              const link = ownLink;
-              if (s.moveAfterUpload && !alreadyInUploadedDir && link?.docKey) {
-                try {
-                  const moved = await moveFileToDir(
-                    item.uri,
-                    s.uploadedDir,
-                    item.size,
-                    item.mtimeSec,
-                  );
-                  if (moved) {
-                    // Перенос состоялся — связь теперь указывает на новый путь.
-                    await removeLocalCloudLink(item.uri);
-                    await saveLocalCloudLink({
-                      local_path: moved.uri,
-                      size: moved.size,
-                      mtime: moved.mtimeSec,
-                      doc_key: link.docKey,
-                      msg_id: link.msgId,
-                      verified_at: Math.floor(Date.now() / 1000),
-                    });
-                  }
-                } catch {}
-              }
               return;
             }
 
@@ -1183,19 +1166,12 @@ export default function DeviceTabScreen() {
         setSelectMode(false);
         setSelected(new Set());
       }
+      // Файлы остаются на своих местах: достаточно обновить связи из БД без
+      // повторного сканирования папки с диска.
       await loadUploadedLocal();
 
-      // Обновляем ту папку, которая открыта сейчас, а не захваченную
-      // замыканием на момент нажатия «В облако» (B-07).
-      const shownPath = currentPathRef.current;
-      scanCacheRef.current.delete(currentPath);
-      scanCacheRef.current.delete(s.uploadedDir);
-      scanCacheRef.current.delete(shownPath);
-      await readFolder(shownPath, true);
-
-      // Снимаем блокировку с выгруженных плиток только после пересканирования
-      // папки и перед финальным алертом — во время пересканирования ни одну
-      // выгруженную плитку нельзя нажать и открыть.
+      // Снимаем блокировку с выгруженных плиток после обновления статусов
+      // облака и перед финальным алертом.
       clearLocalUrisUploading(chosen.map((m) => m.uri));
 
       if (mountedRef.current) {
@@ -1438,7 +1414,7 @@ export default function DeviceTabScreen() {
           </Pressable>
         ) : null}
         <Text style={styles.pathText} numberOfLines={1}>
-          {relPath} ({sortedMedia.length})
+          {relPath} ({visibleMedia.length})
         </Text>
         {loadingFolder ? (
           <ActivityIndicator size="small" color="#4ea1ff" />
@@ -1463,6 +1439,29 @@ export default function DeviceTabScreen() {
         >
           <Ionicons name="checkmark-done" size={16} color="#7cc4ff" />
           <Text style={styles.sortTxt}>+10</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.filterBar}>
+        <Pressable
+          style={[styles.chip, cloudFilter === "all" && styles.chipActive]}
+          onPress={() => changeCloudFilter("all")}
+        >
+          <Text style={styles.chipText}>Все ({sortedMedia.length})</Text>
+        </Pressable>
+        <Pressable
+          style={[styles.chip, cloudFilter === "not_in_cloud" && styles.chipActive]}
+          onPress={() => changeCloudFilter("not_in_cloud")}
+        >
+          <Text style={styles.chipText}>
+            Не в облаке ({notInCloudCount})
+          </Text>
+        </Pressable>
+        <Pressable
+          style={[styles.chip, cloudFilter === "in_cloud" && styles.chipActive]}
+          onPress={() => changeCloudFilter("in_cloud")}
+        >
+          <Text style={styles.chipText}>В облаке ({inCloudCount})</Text>
         </Pressable>
       </View>
 
@@ -1492,7 +1491,7 @@ export default function DeviceTabScreen() {
       <View style={styles.listWrap}>
         <FlashList
           ref={listRef}
-          data={sortedMedia}
+          data={visibleMedia}
           numColumns={3}
           contentContainerStyle={
             !uploading && selectMode && selected.size > 0
@@ -1507,7 +1506,11 @@ export default function DeviceTabScreen() {
           scrollEventThrottle={100}
           ListEmptyComponent={
             !loadingFolder && dirs.length === 0 ? (
-              <Text style={styles.empty}>В этой папке нет фото и видео.</Text>
+              <Text style={styles.empty}>
+                {sortedMedia.length > 0
+                  ? "Нет файлов для выбранного фильтра."
+                  : "В этой папке нет фото и видео."}
+              </Text>
             ) : null
           }
         />
@@ -1584,6 +1587,13 @@ const styles = StyleSheet.create({
   chipActive: { backgroundColor: "#2d7ff9" },
   chipText: { color: "#e1e7ef", fontSize: 12 },
   pathBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 8,
+    paddingBottom: 6,
+    gap: 6,
+  },
+  filterBar: {
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 8,

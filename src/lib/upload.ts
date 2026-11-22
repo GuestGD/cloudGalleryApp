@@ -1,6 +1,4 @@
-import { Directory, File } from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
-import * as MediaLibrary from "expo-media-library/legacy";
 import { Alert } from "react-native";
 import { createMutex } from "./concurrency";
 import {
@@ -14,12 +12,7 @@ import {
   setUploadPrivacyAck,
   upsertCloudDoc,
 } from "./db";
-import { deleteLocalMediaFiles } from "./downloads";
-import {
-  localUriKey,
-  normalizeLocalUri,
-  toFileUri,
-} from "./localUri";
+import { localUriKey } from "./localUri";
 import { ensureVideoThumbnailForLocalFile } from "./videoThumbnail";
 import {
   buildDocMessage,
@@ -43,13 +36,8 @@ const PHOTO_EXTS = new Set([
 ]);
 const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 
-// Сериализует создание/дополнение альбомов через MediaLibrary.
-const albumMutex = createMutex();
-
 // Сериализует отправку документов в чат ВК: без гонок и с паузой между сообщениями.
 const chatMutex = createMutex();
-
-let preferCreateAssetWithoutAlbum = false;
 
 /**
  * Единый реестр активных выгрузок в облако. Ключ — канонический локальный
@@ -191,31 +179,7 @@ export async function startBackgroundLocalUpload(
     localUri: item.uri,
     size: item.size,
     mtimeSec: item.mtimeSec,
-    moved: false,
   };
-}
-
-function isCorruptedMediaLibraryError(error: unknown): boolean {
-  const message = String((error as any)?.message ?? error ?? "");
-  return /corrupted/i.test(message);
-}
-
-export interface LocalFileInfo {
-  uri: string;
-  size: number;
-  mtimeSec: number;
-}
-
-function buildUniqueName(name: string): string {
-  const idx = name.lastIndexOf(".");
-  const d = new Date();
-  const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(
-    d.getDate(),
-  ).padStart(2, "0")}_${String(d.getHours()).padStart(2, "0")}${String(
-    d.getMinutes(),
-  ).padStart(2, "0")}${String(d.getSeconds()).padStart(2, "0")}`;
-  if (idx < 0) return `${name}_${stamp}`;
-  return `${name.slice(0, idx)}_${stamp}${name.slice(idx)}`;
 }
 
 export async function statFileInfo(
@@ -244,121 +208,7 @@ async function generateUniqueRandomId(): Promise<number> {
     if (!(await isRandomIdPending(id))) return id;
   }
   return generateRandomId();
-}
-
-/**
- * Переносит файл в папку «уже загруженных» и возвращает его точное новое
- * расположение (без перемещения между альбомами MediaStore).
- */
-export async function moveFileToDir(
-  fileUri: string,
-  targetDirPath: string,
-  fallbackSize: number,
-  fallbackMtime: number,
-): Promise<LocalFileInfo | null> {
-  const srcFile = new File(fileUri);
-  if (!srcFile.exists) return null;
-
-  const cleanDir = targetDirPath.replace(/\/+$/, "");
-  const destDir = new Directory(toFileUri(cleanDir));
-
-  try {
-    if (!destDir.exists) {
-      destDir.create({ intermediates: true, idempotent: true });
-    }
-    const existing = new File(destDir, srcFile.name);
-    if (existing.exists) {
-      srcFile.rename(buildUniqueName(srcFile.name));
-      if (!srcFile.exists) return null;
-    }
-    srcFile.move(destDir);
-    if (!srcFile.exists) return null;
-    const finalUri = normalizeLocalUri(srcFile.uri);
-    const info = await statFileInfo(finalUri, fallbackSize, fallbackMtime);
-    if (!info.exists) return null;
-    if (fallbackSize > 0 && info.size !== fallbackSize) return null;
-    return { uri: finalUri, size: info.size, mtimeSec: info.mtimeSec };
-  } catch (error) {
-    if (__DEV__) {
-      console.warn(
-        "moveFileToDir: перенос через ФС не удалось, пробуем MediaLibrary:",
-        error,
-      );
-    }
-    const albumName = cleanDir.split("/").pop() || "vkUploaded";
-    const holder: { asset: MediaLibrary.Asset | null } = { asset: null };
-    await albumMutex.runExclusive(async () => {
-      try {
-        const album = await MediaLibrary.getAlbumAsync(albumName);
-        if (album && !preferCreateAssetWithoutAlbum) {
-          holder.asset = await MediaLibrary.createAssetAsync(
-            srcFile.uri,
-            album,
-          );
-          if (holder.asset) return;
-        }
-      } catch (err) {
-        holder.asset = null;
-        if (isCorruptedMediaLibraryError(err)) {
-          preferCreateAssetWithoutAlbum = true;
-        }
-      }
-
-      try {
-        const newAlbum = await MediaLibrary.createAlbumAsync(
-          albumName,
-          undefined,
-          false,
-          srcFile.uri,
-        );
-        const page = await MediaLibrary.getAssetsAsync({
-          album: newAlbum,
-          first: 100,
-          mediaType: ["photo", "video"],
-          sortBy: "creationTime",
-        });
-        const matches = page.assets
-          .filter(
-            (a) => a.filename.toLowerCase() === srcFile.name.toLowerCase(),
-          )
-          .sort((a, b) => b.creationTime - a.creationTime);
-        holder.asset = matches[0] ?? null;
-      } catch {
-        holder.asset = null;
-      }
-
-      if (!holder.asset) {
-        try {
-          const asset = await MediaLibrary.createAssetAsync(srcFile.uri);
-          await MediaLibrary.createAlbumAsync(albumName, asset, false);
-          holder.asset = asset;
-        } catch {
-          holder.asset = null;
-        }
-      }
-    });
-
-    const asset = holder.asset;
-    if (!asset) return null;
-
-    const assetUri = normalizeLocalUri(asset.uri);
-    const assetInfo = await statFileInfo(assetUri, fallbackSize, fallbackMtime);
-    if (!assetInfo.exists) return null;
-    if (fallbackSize > 0 && assetInfo.size !== fallbackSize) return null;
-    try {
-      if (srcFile.exists) {
-        await deleteLocalMediaFiles([srcFile.uri]);
-      }
-    } catch {}
-    return {
-      uri: assetUri,
-      size: assetInfo.size,
-      mtimeSec: assetInfo.mtimeSec,
-    };
-  }
-}
-
-/**
+}/**
  * Одноразовое подтверждение: файлы становятся документами сообщества ВК.
  */
 export async function ensureUploadPrivacyConfirmed(): Promise<boolean> {
@@ -395,12 +245,11 @@ export interface UploadLocalItemResult {
   localUri: string;
   size: number;
   mtimeSec: number;
-  moved: boolean;
 }
 
 /**
  * Выгружает один локальный файл в VK Docs + чат сообщества, обновляет индекс
- * облака и связь local_cloud, а при moveAfterUpload переносит копию в uploadedDir.
+ * облака и связь local_cloud. Файл остаётся на своём исходном месте.
  */
 export async function uploadLocalMediaItem(
   item: UploadLocalItemInput,
@@ -496,7 +345,6 @@ export async function uploadLocalMediaItem(
         localUri: item.uri,
         size,
         mtimeSec,
-        moved: false,
       };
     }
 
@@ -556,33 +404,13 @@ export async function uploadLocalMediaItem(
       }
     }
 
-    const alreadyInUploadedDir =
-      item.folderPath.replace(/\/+$/, "") ===
-      settings.uploadedDir.replace(/\/+$/, "");
-    let localInfo: LocalFileInfo = { uri: item.uri, size, mtimeSec };
-    let moved = false;
-    if (settings.moveAfterUpload && !alreadyInUploadedDir) {
-      try {
-        const next = await moveFileToDir(
-          item.uri,
-          settings.uploadedDir,
-          size,
-          mtimeSec,
-        );
-        if (next) {
-          localInfo = next;
-          moved = true;
-        }
-      } catch {}
-    }
-
     const docKey = savedDoc ? `doc${savedDoc.owner_id}_${savedDoc.id}` : "";
     if (savedDoc) {
       try {
         await saveLocalCloudLink({
-          local_path: localInfo.uri,
-          size: localInfo.size,
-          mtime: localInfo.mtimeSec,
+          local_path: item.uri,
+          size,
+          mtime: mtimeSec,
           doc_key: docKey,
           msg_id: msgId,
           verified_at: Math.floor(Date.now() / 1000),
@@ -598,10 +426,9 @@ export async function uploadLocalMediaItem(
       cancelled: false,
       docKey,
       msgId,
-      localUri: localInfo.uri,
-      size: localInfo.size,
-      mtimeSec: localInfo.mtimeSec,
-      moved,
+      localUri: item.uri,
+      size,
+      mtimeSec,
     };
     });
     return result;

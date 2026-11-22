@@ -6,8 +6,6 @@ export interface AppSettings {
   vkToken: string;
   groupId: string;
   peerId: string;
-  uploadedDir: string;
-  moveAfterUpload: boolean;
 }
 
 export interface CloudDoc {
@@ -110,8 +108,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   vkToken: "",
   groupId: "",
   peerId: "",
-  uploadedDir: "/storage/emulated/0/Pictures/vkUploaded",
-  moveAfterUpload: true,
 };
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -327,8 +323,6 @@ export async function loadSettings(): Promise<AppSettings> {
     vkToken: secureToken ?? DEFAULT_SETTINGS.vkToken,
     groupId: map.get("groupId") ?? DEFAULT_SETTINGS.groupId,
     peerId: map.get("peerId") ?? DEFAULT_SETTINGS.peerId,
-    uploadedDir: map.get("uploadedDir") ?? DEFAULT_SETTINGS.uploadedDir,
-    moveAfterUpload: (map.get("moveAfterUpload") ?? "1") === "1",
   };
 }
 
@@ -350,8 +344,6 @@ export async function saveSettings(s: AppSettings): Promise<void> {
   const pairs: [string, string][] = [
     ["groupId", nextGroupId],
     ["peerId", nextPeerId],
-    ["uploadedDir", s.uploadedDir.trim() || DEFAULT_SETTINGS.uploadedDir],
-    ["moveAfterUpload", s.moveAfterUpload ? "1" : "0"],
   ];
   await db.withTransactionAsync(async () => {
     for (const [key, value] of pairs) {
