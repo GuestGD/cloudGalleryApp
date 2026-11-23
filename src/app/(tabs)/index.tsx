@@ -54,13 +54,16 @@ import {
   toLocalPath,
 } from "../../lib/localUri";
 import {
+  cancelLocalUpload,
   clearLocalUrisUploading,
   ensureUploadPrivacyConfirmed,
   getActiveUploadsMap,
+  isLocalUploadCancelled,
   markLocalUrisUploading,
   subscribeActiveUploads,
   uploadLocalMediaItem,
 } from "../../lib/upload";
+import { PHOTO_EXTS, VIDEO_EXTS, fileIconForExt } from "../../lib/fileKinds";
 import {
   ensureVideoThumbnailForLocalFile,
   getCachedVideoThumbUri,
@@ -75,18 +78,6 @@ const ROOT_PATH = "/storage/emulated/0";
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
 const APP_PACKAGE =
   Application.applicationId ?? "com.anonymous.CloudGalleryApp";
-const PHOTO_EXTS = new Set([
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "heic",
-  "heif",
-  "gif",
-]);
-const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
-const SUPPORTED_EXTS = new Set([...PHOTO_EXTS, ...VIDEO_EXTS]);
-
 interface DirEntry {
   name: string;
   path: string;
@@ -101,6 +92,7 @@ interface MediaEntry {
   size: number;
   mtimeSec: number;
   isVideo: boolean;
+  isPhoto: boolean;
 }
 
 /** Legacy-папка прошлых версий: оставлена только для read-only распознавания. */
@@ -559,8 +551,8 @@ export default function DeviceTabScreen() {
             uri: item.uri,
           });
         } else if (item instanceof File) {
+          if (item.name.startsWith(".")) continue;
           const ext = getExt(item.name);
-          if (!SUPPORTED_EXTS.has(ext)) continue;
           candidates.push({
             name: item.name,
             path: `${basePath}/${item.name}`,
@@ -602,6 +594,7 @@ export default function DeviceTabScreen() {
                 size: syncStat.size,
                 mtimeSec: syncStat.mtimeSec,
                 isVideo: VIDEO_EXTS.has(c.ext),
+                isPhoto: PHOTO_EXTS.has(c.ext),
               });
               return;
             }
@@ -620,6 +613,7 @@ export default function DeviceTabScreen() {
               size: Number(info.size ?? 0),
               mtimeSec,
               isVideo: VIDEO_EXTS.has(c.ext),
+              isPhoto: PHOTO_EXTS.has(c.ext),
             });
           } catch {}
         },
@@ -719,6 +713,7 @@ export default function DeviceTabScreen() {
         setUploadingUris(getActiveUploadsMap());
       },
       async (info) => {
+        if (info.cancelled) return;
         // Фоновые одиночные выгрузки обрабатываем только когда не идёт
         // пакетная выгрузка на этой вкладке (она обновит статусы сама).
         if (!mountedRef.current || uploadingRef.current) return;
@@ -1084,7 +1079,10 @@ export default function DeviceTabScreen() {
         2,
         async (item) => {
           try {
-            if (stopUploadRef.current) return;
+            if (stopUploadRef.current || isLocalUploadCancelled(item.uri)) {
+              clearLocalUrisUploading([item.uri]);
+              return;
+            }
 
             // «Уже в облаке»: подтверждённая выгрузка (local_cloud), точная
             // скачанная копия или файл из служебной папки, однозначно
@@ -1126,7 +1124,10 @@ export default function DeviceTabScreen() {
               },
             );
 
-            if (result.cancelled) return;
+            if (result.cancelled) {
+              clearLocalUrisUploading([item.uri]);
+              return;
+            }
             ok++;
             bumpProgress(item.name);
           } catch (err: any) {
@@ -1333,7 +1334,7 @@ export default function DeviceTabScreen() {
                 size={item.size}
                 mtimeSec={item.mtimeSec}
               />
-            ) : (
+            ) : item.isPhoto ? (
               <Image
                 source={{ uri: item.uri }}
                 recyclingKey={item.uri}
@@ -1341,9 +1342,35 @@ export default function DeviceTabScreen() {
                 style={styles.thumb}
                 contentFit="cover"
               />
+            ) : (
+              <View style={styles.videoPlaceholder}>
+                <Ionicons
+                  name={fileIconForExt(item.ext)}
+                  size={28}
+                  color="#6f86a6"
+                />
+                {item.ext ? (
+                  <Text style={styles.fileExtLabel}>
+                    .{item.ext.toUpperCase()}
+                  </Text>
+                ) : null}
+                <Text style={styles.videoName} numberOfLines={2}>
+                  {item.name}
+                </Text>
+              </View>
             )}
             {isUploadingItem && (
               <View style={styles.tileUploadOverlay}>
+                <Pressable
+                  style={styles.tileCancelBtn}
+                  hitSlop={8}
+                  onPress={(e) => {
+                    e.stopPropagation();
+                    void cancelLocalUpload(item.uri);
+                  }}
+                >
+                  <Ionicons name="close" size={14} color="#fff" />
+                </Pressable>
                 <ActivityIndicator size="small" color="#fff" />
                 {uploadFrac > 0 ? (
                   <Text style={styles.tileUploadPct}>
@@ -1509,7 +1536,7 @@ export default function DeviceTabScreen() {
               <Text style={styles.empty}>
                 {sortedMedia.length > 0
                   ? "Нет файлов для выбранного фильтра."
-                  : "В этой папке нет фото и видео."}
+                  : "В этой папке нет файлов."}
               </Text>
             ) : null
           }
@@ -1683,6 +1710,23 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: "600",
     marginTop: 6,
+  },
+  tileCancelBtn: {
+    position: "absolute",
+    top: 4,
+    left: 4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: "rgba(0, 0, 0, 0.7)",
+    justifyContent: "center",
+    alignItems: "center",
+    zIndex: 20,
+  },
+  fileExtLabel: {
+    color: "#7cc4ff",
+    fontSize: 10,
+    fontWeight: "700",
   },
   videoPlaceholder: {
     flex: 1,

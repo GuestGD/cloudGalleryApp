@@ -36,8 +36,11 @@ import {
 } from "../../lib/videoThumbnail";
 import {
   CloudDoc,
+  getAllCloudTags,
+  getCloudDocsTotalCount,
   getMaxCloudMsgId,
   getStaleCloudDocs,
+  getTopCloudTags,
   loadSettings,
   queryCloudDocs,
   replaceCloudDocs,
@@ -55,14 +58,17 @@ import SortMenuModal, {
   type SortField,
 } from "../../components/SortMenuModal";
 import {
+  cancelDocDownload,
   deleteCloudDocsFromDevice,
   downloadCloudDoc,
   ensureDownloadPermission,
   getActiveDownloadsMap,
   getDeviceCloudCopies,
   subscribeActiveDownloads,
+  DownloadCancelledError,
 } from "../../lib/downloads";
 import { extFromName } from "../../lib/downloadName";
+import { PHOTO_EXTS, VIDEO_EXTS, fileIconForExt } from "../../lib/fileKinds";
 import { runPool } from "../../lib/concurrency";
 import { setViewerSession } from "../../lib/viewerStore";
 import {
@@ -74,10 +80,9 @@ import {
   SyncCancelledError,
 } from "../../lib/vk";
 
-const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
-const PHOTO_EXTS = new Set(["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"]);
 /** Задержка поиска: SQL-запрос не выполняется на каждый символ (P-04). */
 const SEARCH_DEBOUNCE_MS = 250;
+const TAGS_LIMIT = 10;
 const VIEWABILITY_CONFIG = {
   itemVisiblePercentThreshold: 20,
 };
@@ -131,6 +136,7 @@ const CloudTile = React.memo(function CloudTile({
   onLongPress,
   onPreviewError,
   downloadFrac,
+  onCancelDownload,
 }: {
   item: CloudDoc;
   itemSize: number;
@@ -143,6 +149,8 @@ const CloudTile = React.memo(function CloudTile({
   onPreviewError?: (item: CloudDoc) => void;
   /** Доля скачивания 0..1, если файл качается прямо сейчас. */
   downloadFrac?: number;
+  /** Отмена скачивания этого документа (кнопка ✕ на оверлее прогресса). */
+  onCancelDownload?: () => void;
 }) {
   const ext = (item.ext || extFromName(item.title)).toLowerCase();
   const isPhoto = PHOTO_EXTS.has(ext);
@@ -225,10 +233,13 @@ const CloudTile = React.memo(function CloudTile({
         ) : (
           <View style={styles.placeholder}>
             <Ionicons
-              name={isVideo ? "videocam" : "image-outline"}
+              name={isVideo ? "videocam" : isPhoto ? "image-outline" : fileIconForExt(ext)}
               size={28}
               color="#6f86a6"
             />
+            {!isVideo && !isPhoto && ext ? (
+              <Text style={styles.fileExtLabel}>.{ext.toUpperCase()}</Text>
+            ) : null}
             <Text style={styles.tileName} numberOfLines={2}>
               {item.title}
             </Text>
@@ -262,6 +273,18 @@ const CloudTile = React.memo(function CloudTile({
           // Оверлей поверх картинки/заглушки, как индикатор выгрузки на
           // вкладке «Устройство», но без блокировки открытия плитки.
           <View style={styles.tileDownloadOverlay}>
+            {onCancelDownload ? (
+              <Pressable
+                style={styles.tileCancelBtn}
+                hitSlop={8}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  onCancelDownload();
+                }}
+              >
+                <Ionicons name="close" size={14} color="#fff" />
+              </Pressable>
+            ) : null}
             <ActivityIndicator size="small" color="#fff" />
             <View style={styles.tileDownloadRow}>
               <Ionicons name="arrow-down" size={13} color="#fff" />
@@ -300,7 +323,10 @@ export default function CloudScreen() {
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const [sortAnchor, setSortAnchor] = useState<SortAnchor | null>(null);
   const [tagsModalOpen, setTagsModalOpen] = useState(false);
-  const [allTags] = useState<CloudTagCount[]>([]);
+  const [allCount, setAllCount] = useState(0);
+  const [tagCounts, setTagCounts] = useState<CloudTagCount[]>([]);
+  const [allTags, setAllTags] = useState<CloudTagCount[]>([]);
+  const [allTagsLoading, setAllTagsLoading] = useState(false);
   const sortBtnRef = useRef<ViewInstance | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [progressText, setProgressText] = useState("");
@@ -426,15 +452,19 @@ export default function CloudScreen() {
     let cancelled = false;
     (async () => {
       try {
-        const [res] = await Promise.all([
+        const [res, tags, total] = await Promise.all([
           queryCloudDocs({
             query: debouncedQuery,
             sortField: sortField as CloudDocsSortField,
             sortDir: sortDir as CloudDocsSortDirection,
           }),
+          getTopCloudTags(TAGS_LIMIT),
+          getCloudDocsTotalCount(),
         ]);
         if (cancelled || !mountedRef.current) return;
         setDocs(res.docs);
+        setTagCounts(tags);
+        setAllCount(total);
       } catch (error) {
         if (__DEV__) {
           console.warn("queryCloudDocs failed:", error);
@@ -821,6 +851,7 @@ export default function CloudScreen() {
     [query],
   );
   const isAllSelected = query.trim().length === 0;
+  const availableTags = useMemo(() => tagCounts, [tagCounts]);
 
   const handleSelectAllTags = useCallback(() => {
     setQuery("");
@@ -838,6 +869,25 @@ export default function CloudScreen() {
 
   const handleCloseTagsModal = useCallback(() => {
     setTagsModalOpen(false);
+  }, []);
+
+  const handleOpenTagsModal = useCallback(async () => {
+    setAllTagsLoading(true);
+    try {
+      const tags = await getAllCloudTags();
+      if (mountedRef.current) {
+        setAllTags(tags);
+      }
+    } catch {
+      if (__DEV__) {
+        console.warn("getAllCloudTags failed:");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setAllTagsLoading(false);
+        setTagsModalOpen(true);
+      }
+    }
   }, []);
 
   const { visibleDocs, visibleBytes, downloadedCount, notDownloadedCount } =
@@ -1030,6 +1080,7 @@ export default function CloudScreen() {
     let ok = 0;
     let already = 0;
     let failed = 0;
+    let cancelled = 0;
     let firstErrorMessage = "";
     let done = 0;
     const fracs = new Map<number, number>();
@@ -1076,8 +1127,9 @@ export default function CloudScreen() {
               },
             });
           } catch (err: any) {
-            // Пользователь сам нажал «Стоп» — это не ошибка (B-11).
-            if (!cancelBatchRef.current) {
+            if (err instanceof DownloadCancelledError) {
+              if (!cancelBatchRef.current) cancelled++;
+            } else if (!cancelBatchRef.current) {
               failed++;
               // Первая причина важнее счётчика: покажем её в баннере (S-08).
               if (!firstErrorMessage) {
@@ -1126,10 +1178,11 @@ export default function CloudScreen() {
       await refreshDeviceCopies();
 
       const stoppedTxt = cancelBatchRef.current ? " (остановлено)" : "";
+      const cancelledTxt = cancelled > 0 ? `, отменено ${cancelled}` : "";
       const reasonTxt =
         failed > 0 && firstErrorMessage ? ` (${firstErrorMessage})` : "";
       showBanner(
-        `Скачивание${stoppedTxt}: новых ${ok}, уже на устройстве ${already}, ошибок ${failed}${reasonTxt}`,
+        `Скачивание${stoppedTxt}: новых ${ok}, уже на устройстве ${already}, ошибок ${failed}${cancelledTxt}${reasonTxt}`,
       );
     }
   };
@@ -1207,6 +1260,9 @@ export default function CloudScreen() {
           isOnDevice={isOnDevice}
           localUri={localUri}
           downloadFrac={downloadFrac}
+          onCancelDownload={() => {
+            void cancelDocDownload(item.doc_key);
+          }}
           onPress={() => {
             // Пока идёт пакетная операция, выделение заблокировано (B-11).
             if (busyBatch) return;
@@ -1293,6 +1349,40 @@ export default function CloudScreen() {
             <Text style={styles.stopTxt}>Стоп</Text>
           </Pressable>
         ) : null}
+      </View>
+
+      <View style={styles.tagsRow}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.tagsBar}
+          contentContainerStyle={styles.tagsContent}
+        >
+          <Pressable
+            style={[styles.chip, isAllSelected && styles.chipActive]}
+            onPress={handleSelectAllTags}
+          >
+            <Text style={styles.chipText}>Все ({allCount})</Text>
+          </Pressable>
+          {availableTags.map(({ tag, count }) => {
+            const isSelected = selectedTags.has(tag.toLowerCase());
+            return (
+              <Pressable
+                key={tag}
+                style={[styles.chip, isSelected && styles.chipActive]}
+                onPress={() => handleToggleTag(tag)}
+              >
+                <Text style={styles.chipText}>
+                  {tag} ({count})
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+        <Pressable style={styles.allTagsBtn} onPress={handleOpenTagsModal}>
+          <Ionicons name="pricetags-outline" size={14} color="#7cc4ff" />
+          <Text style={styles.allTagsBtnText}>Все теги</Text>
+        </Pressable>
       </View>
 
       <View style={styles.filterRow}>
@@ -1477,7 +1567,7 @@ export default function CloudScreen() {
       <TagsModal
         visible={tagsModalOpen}
         tags={allTags}
-        loading={false}
+        loading={allTagsLoading}
         selectedTags={selectedTags}
         isAllSelected={isAllSelected}
         onToggleTag={handleToggleTag}
@@ -1656,6 +1746,23 @@ const styles = StyleSheet.create({
   tileDownloadPct: {
     color: "#fff",
     fontSize: 10,
+  },
+  tileCancelBtn: {
+    position: "absolute",
+    top: 4,
+    left: 4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: "rgba(0, 0, 0, 0.7)",
+    justifyContent: "center",
+    alignItems: "center",
+    zIndex: 20,
+  },
+  fileExtLabel: {
+    color: "#7cc4ff",
+    fontSize: 10,
+    fontWeight: "700",
   },
   checkMark: {
     position: "absolute",

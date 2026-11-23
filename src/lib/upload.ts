@@ -14,6 +14,7 @@ import {
 } from "./db";
 import { localUriKey } from "./localUri";
 import { ensureVideoThumbnailForLocalFile } from "./videoThumbnail";
+import { PHOTO_EXTS, VIDEO_EXTS } from "./fileKinds";
 import {
   buildDocMessage,
   docEternalUrl,
@@ -21,20 +22,11 @@ import {
   docToCloudDoc,
   fetchDocFromMessage,
   generateRandomId,
+  MAX_VK_DOC_BYTES,
   sendDocMessage,
+  UploadCancelledError,
   uploadFileToDocs,
 } from "./vk";
-
-const PHOTO_EXTS = new Set([
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "heic",
-  "heif",
-  "gif",
-]);
-const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 
 // Сериализует отправку документов в чат ВК: без гонок и с паузой между сообщениями.
 const chatMutex = createMutex();
@@ -46,15 +38,39 @@ const chatMutex = createMutex();
  * показывать индикатор с блокировкой открытия плитки.
  */
 const activeUploads = new Map<string, number>();
+const cancelledUploadKeys = new Set<string>();
+const activeUploadCancelFns = new Map<string, () => Promise<void>>();
 const progressListeners = new Set<() => void>();
 type UploadFinishListener = (info: {
   uri: string;
   ok: boolean;
+  cancelled?: boolean;
   error?: unknown;
 }) => void | Promise<void>;
 const finishListeners = new Set<UploadFinishListener>();
 // Промисы выгрузок в полёте по ключу — защита от повторного запуска одного файла.
 const inFlightUploads = new Map<string, Promise<UploadLocalItemResult>>();
+
+export function isLocalUploadCancelled(uri: string): boolean {
+  const key = localUriKey(uri);
+  return key ? cancelledUploadKeys.has(key) : false;
+}
+
+/**
+ * Отменяет выгрузку конкретного файла: сразу прерывает HTTP-задачу, если она
+ * идёт, либо снимает файл из очереди, если он ещё не стартовал в пуле.
+ */
+export async function cancelLocalUpload(uri: string): Promise<void> {
+  const key = localUriKey(uri);
+  if (!key) return;
+  cancelledUploadKeys.add(key);
+  const cancelFn = activeUploadCancelFns.get(key);
+  if (cancelFn) {
+    await cancelFn();
+  } else if (!inFlightUploads.has(key) && activeUploads.delete(key)) {
+    progressListeners.forEach((cb) => cb());
+  }
+}
 
 /** Проверяет, идёт ли прямо сейчас выгрузка файла по URI. */
 export function isLocalUriUploading(uri: string): boolean {
@@ -71,6 +87,7 @@ export function markLocalUrisUploading(uris: string[]): void {
   let changed = false;
   for (const uri of uris) {
     const key = localUriKey(uri);
+    cancelledUploadKeys.delete(key);
     if (!key || activeUploads.has(key)) continue;
     activeUploads.set(key, 0);
     changed = true;
@@ -85,6 +102,8 @@ export function clearLocalUrisUploading(uris: string[]): void {
     const key = localUriKey(uri);
     if (!key) continue;
     if (activeUploads.delete(key)) changed = true;
+    cancelledUploadKeys.delete(key);
+    activeUploadCancelFns.delete(key);
   }
   if (changed) progressListeners.forEach((cb) => cb());
 }
@@ -124,6 +143,7 @@ export async function startBackgroundLocalUpload(
   const existing = inFlightUploads.get(key);
   if (existing) return existing;
 
+  cancelledUploadKeys.delete(key);
   activeUploads.set(key, 0);
   progressListeners.forEach((cb) => cb());
 
@@ -155,7 +175,9 @@ export async function startBackgroundLocalUpload(
     // Перед снятием блокировки дожидаемся всех подписчиков о завершении:
     // DeviceTabScreen за это время пересканирует папку и уберёт перенесённый
     // файл из списка, так что плитка не успеет разблокироваться раньше.
-    if (!error) {
+    const wasCancelled =
+      Boolean(result?.cancelled) || error instanceof UploadCancelledError;
+    if (!error && !wasCancelled) {
       activeUploads.set(key, 1);
       progressListeners.forEach((cb) => cb());
     }
@@ -163,13 +185,16 @@ export async function startBackgroundLocalUpload(
       Array.from(finishListeners).map((cb) =>
         Promise.resolve(cb({
           uri: item.uri,
-          ok: result ? !result.cancelled : false,
-          error,
+          ok: Boolean(result && !result.cancelled),
+          cancelled: wasCancelled,
+          error: wasCancelled ? undefined : error,
         })),
       ),
     );
     inFlightUploads.delete(key);
     activeUploads.delete(key);
+    cancelledUploadKeys.delete(key);
+    activeUploadCancelFns.delete(key);
     progressListeners.forEach((cb) => cb());
   }
   return result ?? {
@@ -287,6 +312,25 @@ export async function uploadLocalMediaItem(
     mtimeSec = info.mtimeSec;
   }
 
+  if (size > MAX_VK_DOC_BYTES) {
+    throw new Error("Размер файла превышает лимит ВК (4 ГБ)");
+  }
+
+  const effectiveStop = () =>
+    Boolean(shouldStop?.() || (key && cancelledUploadKeys.has(key)));
+  const cancelledResult = (): UploadLocalItemResult => ({
+    cancelled: true,
+    docKey: "",
+    msgId: 0,
+    localUri: item.uri,
+    size,
+    mtimeSec,
+  });
+
+  if (effectiveStop()) {
+    return cancelledResult();
+  }
+
   const pkey = `${chatKey}|${item.uri}|${size}|${mtimeSec}`;
   const pending = await getPendingChat(pkey);
   let attach = pending?.attach ?? "";
@@ -305,13 +349,28 @@ export async function uploadLocalMediaItem(
   let result: UploadLocalItemResult | null = null;
   try {
     if (!attach) {
-      savedDoc = await uploadFileToDocs(
-        settings.vkToken,
-        settings.groupId,
-        item.uri,
-        item.name,
-        wrappedOnProgress,
-      );
+      try {
+        savedDoc = await uploadFileToDocs(
+          settings.vkToken,
+          settings.groupId,
+          item.uri,
+          item.name,
+          {
+            onProgress: wrappedOnProgress,
+            shouldStop: effectiveStop,
+            registerCancel: (fn) => {
+              if (!key) return;
+              if (fn) activeUploadCancelFns.set(key, fn);
+              else activeUploadCancelFns.delete(key);
+            },
+          },
+        );
+      } catch (err) {
+        if (err instanceof UploadCancelledError || effectiveStop()) {
+          return cancelledResult();
+        }
+        throw err;
+      }
       attach = docToAttachment(savedDoc);
       await savePendingChat({
         pkey,
@@ -337,16 +396,7 @@ export async function uploadLocalMediaItem(
     }
 
     result = await chatMutex.runExclusive(async () => {
-      if (shouldStop?.()) {
-      return {
-        cancelled: true,
-        docKey: "",
-        msgId: 0,
-        localUri: item.uri,
-        size,
-        mtimeSec,
-      };
-    }
+      if (effectiveStop()) return cancelledResult();
 
     const text = buildDocMessage(
       item.name,
@@ -434,8 +484,10 @@ export async function uploadLocalMediaItem(
     return result;
   } finally {
     if (key) {
+      activeUploadCancelFns.delete(key);
       if (!keepRegistryLock) {
         activeUploads.delete(key);
+        cancelledUploadKeys.delete(key);
         progressListeners.forEach((cb) => cb());
       }
       // keepRegistryLock: ключ остаётся в реестре с прогрессом 1;

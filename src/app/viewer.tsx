@@ -45,10 +45,12 @@ import {
   getDocDeviceStatus,
   isDocDownloading,
   subscribeDocDownload,
+  DownloadCancelledError,
   VK_CLOUD_DIR,
   type DocDeviceStatus,
 } from "../lib/downloads";
 import { extFromName, getSafeDownloadName } from "../lib/downloadName";
+import { PHOTO_EXTS, VIDEO_EXTS, fileIconForExt } from "../lib/fileKinds";
 import {
   normalizeLocalUri,
   toFileUri,
@@ -72,18 +74,6 @@ import {
   subscribeActiveUploads,
   startBackgroundLocalUpload,
 } from "../lib/upload";
-
-const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
-const PHOTO_EXTS = new Set([
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "heic",
-  "heif",
-  "gif",
-]);
-const MEDIA_EXTS = new Set([...PHOTO_EXTS, ...VIDEO_EXTS]);
 
 /** Временная папка для файлов, подготовленных к отправке во внешние приложения. */
 function getShareTmpDir(): Directory {
@@ -690,6 +680,36 @@ function VideoSlide({
   );
 }
 
+/**
+ * Безопасный слайд не-медиа файла (PDF, ZIP, DOCX и др.): только карточка
+ * с иконкой, расширением, именем и размером — без загрузки содержимого.
+ */
+function FileSlide({
+  item,
+  width,
+  height,
+}: {
+  item: ViewerItem;
+  width: number;
+  height: number;
+}) {
+  const ext = (item.ext || extFromName(item.title)).toLowerCase();
+  return (
+    <View style={[styles.center, styles.fileSlide, { width, height }]}>
+      <View style={styles.fileSlideCard}>
+        <Ionicons name={fileIconForExt(ext)} size={56} color="#7cc4ff" />
+        {ext ? (
+          <Text style={styles.fileSlideExt}>.{ext.toUpperCase()}</Text>
+        ) : null}
+        <Text style={styles.fileSlideTitle} numberOfLines={3}>
+          {item.title}
+        </Text>
+        <Text style={styles.fileSlideSize}>{formatBytes(item.size)}</Text>
+      </View>
+    </View>
+  );
+}
+
 export default function ViewerScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -909,8 +929,7 @@ export default function ViewerScreen() {
 
   useEffect(() => {
     if (!current || !showInfo) return;
-    const isImage = !VIDEO_EXTS.has((current.ext ?? "").toLowerCase());
-    if (!isImage) return;
+    if (!PHOTO_EXTS.has((current.ext ?? "").toLowerCase())) return;
     // Размеры уже известны из preview VK — оригинал не скачиваем (P-09).
     if ((current.width ?? 0) > 0 && (current.height ?? 0) > 0) return;
     // Для удалённых файлов вообще не тянем оригинал только ради размеров.
@@ -1102,7 +1121,7 @@ export default function ViewerScreen() {
       // записи в Pictures/vkCloud, которую проверит сам downloadDocToVkCloud.
       const ext = ((current.ext ?? "") || extFromName(current.title))
         .toLowerCase();
-      const isMediaFile = MEDIA_EXTS.has(ext);
+      const isMediaFile = PHOTO_EXTS.has(ext) || VIDEO_EXTS.has(ext);
       if (isMediaFile) {
         const ok = await ensureDownloadPermission();
         if (!ok) {
@@ -1151,6 +1170,7 @@ export default function ViewerScreen() {
       }
     } catch (e: any) {
       if (!mountedRef.current) return;
+      if (e instanceof DownloadCancelledError) return;
       Alert.alert("Ошибка скачивания", e?.message ?? String(e));
     } finally {
       if (!mountedRef.current) return;
@@ -1551,6 +1571,7 @@ export default function ViewerScreen() {
   }
 
   const isVideoFile = VIDEO_EXTS.has((current.ext ?? "").toLowerCase());
+  const isPhotoFile = PHOTO_EXTS.has((current.ext ?? "").toLowerCase());
   const knownCloudDimensions =
     (current.width ?? 0) > 0 && (current.height ?? 0) > 0
       ? { width: current.width ?? 0, height: current.height ?? 0 }
@@ -1681,7 +1702,9 @@ export default function ViewerScreen() {
               }
             }}
             renderItem={({ item, index }) => {
-              const isVideo = VIDEO_EXTS.has((item.ext ?? "").toLowerCase());
+              const ext = (item.ext || extFromName(item.title)).toLowerCase();
+              const isVideo = VIDEO_EXTS.has(ext);
+              const isPhoto = PHOTO_EXTS.has(ext);
               const isActiveSlide = index === activeIndex;
               const key = item.docKey ?? item.url;
               // Каждый слайд грузит свой актуальный uri: разрешённый источник
@@ -1690,35 +1713,48 @@ export default function ViewerScreen() {
               // Pictures/vkCloud) — открываем мгновенно без сетевого запроса.
               const uri = resolvedUrls[key] ?? item.localUri ?? item.url;
               const slideVersion = slideVersions[key] ?? 0;
-              return isVideo ? (
-                <VideoSlide
+              if (isVideo) {
+                return (
+                  <VideoSlide
+                    key={`${key}_v${slideVersion}`}
+                    slideKey={key}
+                    item={item}
+                    uri={uri}
+                    width={width}
+                    height={stageHeight}
+                    isActive={isActiveSlide}
+                    onSlideError={handleSlideError}
+                  />
+                );
+              }
+              if (isPhoto) {
+                return (
+                  <ZoomableImage
+                    key={`${key}_v${slideVersion}`}
+                    slideKey={key}
+                    item={item}
+                    uri={uri}
+                    // previewUri всегда стабилен для слайда — не переключаемся
+                    // между undefined и строкой при свайпе, иначе expo-image
+                    // перезапускает загрузку оригинала.
+                    previewUri={item.previewUrl}
+                    width={width}
+                    height={stageHeight}
+                    isActiveSlide={isActiveSlide}
+                    initiallyLoaded={loadedUrisRef.current.has(uri)}
+                    isZoomed={isZoomed && isActiveSlide}
+                    onZoomChange={handleZoomChange}
+                    onSlideLoad={handleSlideLoad}
+                    onSlideError={handleSlideError}
+                  />
+                );
+              }
+              return (
+                <FileSlide
                   key={`${key}_v${slideVersion}`}
-                  slideKey={key}
                   item={item}
-                  uri={uri}
                   width={width}
                   height={stageHeight}
-                  isActive={isActiveSlide}
-                  onSlideError={handleSlideError}
-                />
-              ) : (
-                <ZoomableImage
-                  key={`${key}_v${slideVersion}`}
-                  slideKey={key}
-                  item={item}
-                  uri={uri}
-                  // previewUri всегда стабилен для слайда — не переключаемся
-                  // между undefined и строкой при свайпе, иначе expo-image
-                  // перезапускает загрузку оригинала.
-                  previewUri={item.previewUrl}
-                  width={width}
-                  height={stageHeight}
-                  isActiveSlide={isActiveSlide}
-                  initiallyLoaded={loadedUrisRef.current.has(uri)}
-                  isZoomed={isZoomed && isActiveSlide}
-                  onZoomChange={handleZoomChange}
-                  onSlideLoad={handleSlideLoad}
-                  onSlideError={handleSlideError}
                 />
               );
             }}
@@ -1873,7 +1909,7 @@ export default function ViewerScreen() {
             <View style={styles.modalRow}>
               <Text style={styles.modalLabel}>Тип</Text>
               <Text style={styles.modalValue}>
-                {isVideoFile ? "Видео" : "Изображение"}
+                {isVideoFile ? "Видео" : isPhotoFile ? "Изображение" : "Файл"}
                 {current.ext ? ` · ${current.ext.toUpperCase()}` : ""}
               </Text>
             </View>
@@ -1959,6 +1995,37 @@ const styles = StyleSheet.create({
   // высота измеряется через onLayout.
   stage: { flex: 1 },
   media: { width: "100%", height: "100%" },
+  fileSlide: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "#141923",
+  },
+  fileSlideCard: {
+    alignItems: "center",
+    gap: 10,
+    padding: 16,
+    backgroundColor: "#1e2633",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#232a36",
+  },
+  fileSlideExt: {
+    color: "#7cc4ff",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  fileSlideTitle: {
+    color: "#f0f4f8",
+    fontSize: 15,
+    fontWeight: "600",
+    textAlign: "center",
+  },
+  fileSlideSize: {
+    color: "#9ecbff",
+    fontSize: 12,
+    textAlign: "center",
+  },
   loadingOverlay: {
     ...StyleSheet.absoluteFill,
     alignItems: "center",

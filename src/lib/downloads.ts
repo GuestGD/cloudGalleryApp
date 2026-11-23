@@ -32,12 +32,20 @@ import {
 } from "./db";
 import { ensureVideoThumbnailForLocalFile } from "./videoThumbnail";
 import { normalizeVkUrl, refreshDocUrl } from "./vk";
+import { PHOTO_EXTS, VIDEO_EXTS } from "./fileKinds";
 
 export const VK_CLOUD_DIR = "file:///storage/emulated/0/Pictures/vkCloud";
 const VK_CLOUD_PATH = "/storage/emulated/0/Pictures/vkCloud";
 const ALBUM_NAME = "vkCloud";
 /** Сколько ждём прогресса скачивания, прежде чем считать его зависшим (S-07). */
-const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
+
+export class DownloadCancelledError extends Error {
+  constructor() {
+    super("Загрузка отменена");
+    this.name = "DownloadCancelledError";
+  }
+}
 
 // Сериализует только поиск/создание альбома. createAssetAsync(src, album)
 // не перемещает файл, поэтому Android 11+ не показывает подтверждение
@@ -53,6 +61,8 @@ interface DownloadEntry {
   promise: Promise<"downloaded" | "already">;
   fraction: number;
   listeners: Set<(frac: number) => void>;
+  cancelFn?: (() => Promise<void>) | null;
+  cancelled?: boolean;
 }
 const activeDownloads = new Map<string, DownloadEntry>();
 const downloadProgressListeners = new Set<() => void>();
@@ -90,6 +100,17 @@ export function subscribeActiveDownloads(
     downloadProgressListeners.delete(onUpdate);
     if (onFinish) downloadFinishListeners.delete(onFinish);
   };
+}
+
+/** Отменяет активное скачивание документа по doc_key. */
+export async function cancelDocDownload(docKey: string): Promise<void> {
+  if (!docKey) return;
+  const entry = activeDownloads.get(docKey);
+  if (!entry) return;
+  entry.cancelled = true;
+  if (entry.cancelFn) {
+    await entry.cancelFn();
+  }
 }
 
 /**
@@ -136,16 +157,7 @@ function isCorruptedMediaLibraryError(error: unknown): boolean {
   return /corrupted/i.test(message);
 }
 
-const PHOTO_SET = new Set([
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "heic",
-  "heif",
-  "gif",
-]);
-const VIDEO_SET = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
+/** Медиа-расширения — общие для выгрузки, скачивания и просмотра. */
 
 /** Android 13+ запрашиваем только фото и видео: аудио приложению не нужно. */
 const MEDIA_GRANULAR: MediaLibrary.GranularPermission[] = ["photo", "video"];
@@ -168,6 +180,7 @@ export interface DownloadDocOptions {
   docKey?: string;
   onProgress?: (fraction: number) => void;
   registerCancel?: (cancelFn: (() => Promise<void>) | null) => void;
+  shouldCancel?: () => boolean;
   /** Освежить протухшую ссылку (B-06). Возвращает новый url или null. */
   refreshUrl?: () => Promise<string | null>;
 }
@@ -946,7 +959,7 @@ async function runDownloadDocToVkCloud(
   // галерею (и, хуже, createAssetAsync вызывался без расширения).
   const effectiveExt =
     cleanExt || extFromName(fileName) || extFromName(title);
-  const isMedia = PHOTO_SET.has(effectiveExt) || VIDEO_SET.has(effectiveExt);
+  const isMedia = PHOTO_EXTS.has(effectiveExt) || VIDEO_EXTS.has(effectiveExt);
 
   const destDir = isMedia ? null : new Directory(VK_CLOUD_DIR);
   if (destDir) {
@@ -1028,7 +1041,7 @@ async function runDownloadDocToVkCloud(
     const cancel = async () => {
       finished = true;
       stopWatchdog();
-      failDownload?.(new Error("Загрузка отменена"));
+      failDownload?.(new DownloadCancelledError());
       try {
         await resumable.cancelAsync();
       } catch {}
@@ -1097,6 +1110,8 @@ async function runDownloadDocToVkCloud(
         throw err;
       }
     }
+
+    if (options.shouldCancel?.()) throw new DownloadCancelledError();
 
     let saved: { assetId: string | null; localUri: string; fileName: string };
     if (isMedia) {
@@ -1172,7 +1187,7 @@ async function runDownloadDocToVkCloud(
           console.warn("saveCloudDownload failed:", e);
         }
       }
-      if (VIDEO_SET.has(effectiveExt)) {
+      if (VIDEO_EXTS.has(effectiveExt)) {
         void ensureVideoThumbnailForLocalFile(saved.localUri, docKey);
       }
     }
@@ -1216,6 +1231,7 @@ export async function downloadDocToVkCloud(
     promise: null as unknown as Promise<"downloaded" | "already">,
     fraction: 0,
     listeners: new Set(onProgress ? [onProgress] : []),
+    cancelled: false,
   };
 
   let lastDownloadProgressNotify = 0;
@@ -1239,6 +1255,14 @@ export async function downloadDocToVkCloud(
   const entryPromise = runDownloadDocToVkCloud(url, title, ext, {
     ...options,
     onProgress: wrappedProgress,
+    shouldCancel: () => Boolean(entry.cancelled),
+    registerCancel: (fn) => {
+      entry.cancelFn = fn;
+      options.registerCancel?.(fn);
+      if (fn && entry.cancelled) {
+        void fn();
+      }
+    },
   });
   entry.promise = entryPromise;
   if (docKey) {
@@ -1253,6 +1277,7 @@ export async function downloadDocToVkCloud(
     },
   ).finally(() => {
     if (docKey) {
+      entry.cancelFn = null;
       activeDownloads.delete(docKey);
       downloadProgressListeners.forEach((cb) => cb());
       downloadFinishListeners.forEach((cb) =>

@@ -1,26 +1,25 @@
 import * as LegacyFS from "expo-file-system/legacy";
 import type { CloudDoc } from "./db";
+import {
+  ARCHIVE_EXTS,
+  AUDIO_EXTS,
+  DOC_EXTS,
+  PHOTO_EXTS,
+  VIDEO_EXTS,
+} from "./fileKinds";
 
 const API_URL = "https://api.vk.com/method/";
 const API_VERSION = "5.131";
 
+/** Максимальный размер документа ВК — 4 ГБ. */
+export const MAX_VK_DOC_BYTES = 4 * 1024 * 1024 * 1024;
 /** Таймаут одного запроса к VK API (S-07). */
 const VK_FETCH_TIMEOUT_MS = 30_000;
-/** Сколько ждём прогресса/завершения выгрузки файла, прежде чем отменить её (S-07). */
-const UPLOAD_IDLE_TIMEOUT_MS = 60_000;
+/** Сколько ждём прогресса/ответа сервера при выгрузке файла (S-07). */
+const UPLOAD_IDLE_TIMEOUT_MS = 120_000;
 /** peer_id начиная с этого значения — это чат/беседа, а не пользователь. */
 const PEER_ID_CHAT_THRESHOLD = 2_000_000_000;
 
-const PHOTO_EXTS = new Set([
-  "jpg",
-  "jpeg",
-  "png",
-  "webp",
-  "heic",
-  "heif",
-  "gif",
-]);
-const VIDEO_EXTS = new Set(["mp4", "mov", "mkv", "avi", "3gp", "webm"]);
 const DATE_RE =
   /(?:^|[^\d])(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?=$|[^\d])/;
 
@@ -35,6 +34,13 @@ export class TooManyRequestsError extends Error {
   constructor(msg: string) {
     super(msg);
     this.name = "TooManyRequestsError";
+  }
+}
+
+export class UploadCancelledError extends Error {
+  constructor() {
+    super("Выгрузка отменена");
+    this.name = "UploadCancelledError";
   }
 }
 
@@ -360,13 +366,26 @@ export function buildDocMessage(
   const rawExt = (
     ext || (title.includes(".") ? (title.split(".").pop() ?? "") : "")
   ).toLowerCase();
-  const extTag = rawExt.replace(/[^a-z0-9а-яё_]/gi, "");
+  const extTag = rawExt
+    .replace(/[^a-z0-9а-яё_]/gi, "_")
+    .replace(/^_+|_+$/g, "");
 
   let typeTag = "#файл";
-  if (VIDEO_EXTS.has(extTag)) typeTag = "#видео";
-  else if (PHOTO_EXTS.has(extTag)) typeTag = "#фото";
+  let categoryTag = "";
+  if (VIDEO_EXTS.has(extTag)) {
+    typeTag = "#видео";
+  } else if (PHOTO_EXTS.has(extTag)) {
+    typeTag = "#фото";
+  } else if (ARCHIVE_EXTS.has(extTag)) {
+    categoryTag = "#архив";
+  } else if (DOC_EXTS.has(extTag)) {
+    categoryTag = "#документ";
+  } else if (AUDIO_EXTS.has(extTag)) {
+    categoryTag = "#аудио";
+  }
 
   const tags: string[] = [typeTag];
+  if (categoryTag) tags.push(categoryTag);
   if (extTag) tags.push(`#${extTag}`);
 
   let year: string | null = null;
@@ -501,13 +520,25 @@ class UploadAttemptError extends Error {
 const MAX_UPLOAD_ATTEMPTS = 4;
 const UPLOAD_BACKOFF_MS = [800, 1600, 2500];
 
+export interface UploadFileOptions {
+  onProgress?: (fraction: number) => void;
+  shouldStop?: () => boolean;
+  registerCancel?: (cancelFn: (() => Promise<void>) | null) => void;
+}
+
 export async function uploadFileToDocs(
   token: string,
   groupId: string,
   fileUri: string,
   title: string,
-  onProgress?: (fraction: number) => void,
+  onProgressOrOptions?: ((fraction: number) => void) | UploadFileOptions,
 ): Promise<any> {
+  const opts: UploadFileOptions =
+    typeof onProgressOrOptions === "function"
+      ? { onProgress: onProgressOrOptions }
+      : (onProgressOrOptions ?? {});
+  const { onProgress, shouldStop, registerCancel } = opts;
+
   const startedAt = Date.now();
   if (__DEV__) {
     console.log(`[VKUpload] start title="${title}" uri="${fileUri}"`);
@@ -516,6 +547,7 @@ export async function uploadFileToDocs(
   let lastErr: any = null;
 
   for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+    if (shouldStop?.()) throw new UploadCancelledError();
     if (__DEV__) {
       console.log(
         `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} title="${title}"`,
@@ -613,11 +645,24 @@ export async function uploadFileToDocs(
           },
         );
 
+      const cancel = async () => {
+        finished = true;
+        stopWatchdog();
+        failUpload?.(new UploadCancelledError());
+        try {
+          await task.cancelAsync();
+        } catch {}
+      };
+      registerCancel?.(cancel);
+
       armWatchdog();
       let uploadRes: Awaited<ReturnType<typeof task.uploadAsync>>;
       try {
         uploadRes = await uploadOnce();
       } catch (err) {
+        if (err instanceof UploadCancelledError || shouldStop?.()) {
+          throw new UploadCancelledError();
+        }
         if (__DEV__) {
           console.warn(
             `[VKUpload] attempt=${attempt}/${MAX_UPLOAD_ATTEMPTS} uploadTask error title="${title}" server="${serverLabel}" t=${Date.now() - startedAt}ms`,
@@ -630,6 +675,7 @@ export async function uploadFileToDocs(
           serverLabel,
         );
       } finally {
+        registerCancel?.(null);
         finished = true;
         stopWatchdog();
         failUpload = null;
@@ -690,6 +736,11 @@ export async function uploadFileToDocs(
       }
       return saved.doc;
     } catch (err: any) {
+      if (err instanceof UploadCancelledError || shouldStop?.()) {
+        throw err instanceof UploadCancelledError
+          ? err
+          : new UploadCancelledError();
+      }
       if (err?.transient && err.serverLabel) {
         banUploadServer(err.serverLabel, 60_000);
       }
