@@ -11,6 +11,7 @@ import {
   Alert,
   FlatList,
   Modal,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -49,6 +50,7 @@ import {
   VK_CLOUD_DIR,
   type DocDeviceStatus,
 } from "../lib/downloads";
+import { openFileWithChooser } from "../lib/openWith";
 import { extFromName, getSafeDownloadName } from "../lib/downloadName";
 import { PHOTO_EXTS, VIDEO_EXTS, fileIconForExt } from "../lib/fileKinds";
 import {
@@ -269,9 +271,191 @@ function mimeTypeFor(ext: string): { mimeType: string; uti?: string } {
       return { mimeType: "video/x-msvideo", uti: "public.avi" };
     case "3gp":
       return { mimeType: "video/3gpp", uti: "public.3gpp" };
+    case "pdf":
+      return { mimeType: "application/pdf", uti: "com.adobe.pdf" };
+    case "txt":
+    case "log":
+    case "md":
+      return { mimeType: "text/plain", uti: "public.plain-text" };
+    case "csv":
+      return { mimeType: "text/csv", uti: "public.comma-separated-values-text" };
+    case "json":
+      return { mimeType: "application/json", uti: "public.json" };
+    case "xml":
+      return { mimeType: "application/xml", uti: "public.xml" };
+    case "doc":
+      return { mimeType: "application/msword" };
+    case "docx":
+      return {
+        mimeType:
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      };
+    case "xls":
+      return { mimeType: "application/vnd.ms-excel" };
+    case "xlsx":
+      return {
+        mimeType:
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      };
+    case "ppt":
+      return { mimeType: "application/vnd.ms-powerpoint" };
+    case "pptx":
+      return {
+        mimeType:
+          "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      };
+    case "rtf":
+      return { mimeType: "application/rtf" };
+    case "epub":
+      return { mimeType: "application/epub+zip" };
+    case "zip":
+      return { mimeType: "application/zip", uti: "public.zip-archive" };
+    case "rar":
+      return { mimeType: "application/vnd.rar" };
+    case "7z":
+      return { mimeType: "application/x-7z-compressed" };
+    case "tar":
+      return { mimeType: "application/x-tar" };
+    case "gz":
+      return { mimeType: "application/gzip" };
+    case "mp3":
+      return { mimeType: "audio/mpeg", uti: "public.mp3" };
+    case "wav":
+      return { mimeType: "audio/wav" };
+    case "ogg":
+    case "opus":
+      return { mimeType: "audio/ogg" };
+    case "flac":
+      return { mimeType: "audio/flac" };
+    case "aac":
+      return { mimeType: "audio/aac" };
+    case "m4a":
+      return { mimeType: "audio/mp4", uti: "public.mpeg-4-audio" };
+    case "apk":
+      return { mimeType: "application/vnd.android.package-archive" };
     default:
-      return { mimeType: "application/octet-stream" };
+      return { mimeType: "*/*" };
   }
+}
+
+/**
+ * Готовит локальную копию файла в Paths.cache/share_tmp для открытия/отправки
+ * во внешнем приложении, и возвращает её file:// URI + MIME-тип (+ UTI для iOS).
+ * Работает и для локальных файлов, и для облачных: при необходимости скачивает
+ * файл, обновляя протухшую ссылку VK при 403/404.
+ * Временный файл не удаляется сразу после возврата: сторонние приложения
+ * читают content:// URI асинхронно уже после того, как управление вернулось.
+ */
+async function prepareLocalFileForExternalApp(
+  item: ViewerItem,
+): Promise<{ localFileUri: string; mimeType: string; uti?: string }> {
+  await cleanupShareTmp();
+  const rawExt = (item.ext || extFromName(item.title) || "")
+    .replace(/^\./, "")
+    .toLowerCase();
+  const { mimeType, uti } = mimeTypeFor(rawExt);
+  const safeName = getSafeDownloadName(item.title, rawExt) || `file_${Date.now()}`;
+
+  let localFileUri: string | null = null;
+
+  if (item.isLocal) {
+    // Локальный файл: копируем во временную папку кэша под безопасным именем —
+    // FileProvider на Android надёжно отдаёт такой файл даже для путей на
+    // внешней памяти и имён с # / %.
+    if (item.url.startsWith("file://")) {
+      localFileUri = await copyToShareTmp(item.url, safeName);
+    } else {
+      // content:// и др. валидные URI отдаём как есть.
+      localFileUri = item.url;
+    }
+  } else {
+    // Облачный файл: отдаём уже скачанную копию — без лишнего трафика.
+    let localUri: string | null = null;
+    if (item.docKey) {
+      const status = await getDocDeviceStatus(item.docKey);
+      if (
+        status.onDevice &&
+        status.localUri &&
+        status.localUri.startsWith("file://") &&
+        (await fileExistsAsync(status.localUri))
+      ) {
+        localUri = await copyToShareTmp(toFileUri(status.localUri), safeName);
+      }
+    }
+    if (!localUri) {
+      if (!item.docKey || !item.msgId) {
+        throw new Error("Не удалось подготовить файл облака для отправки.");
+      }
+      const s = await loadSettings();
+      let url = item.url;
+      let triedRefresh = false;
+      ensureShareTmpDir();
+      const tmpDir = getShareTmpDir();
+      const tmpFile = new File(tmpDir, safeName);
+      try {
+        if (tmpFile.exists) tmpFile.delete();
+      } catch {}
+      for (;;) {
+        try {
+          const res = await LegacyFS.downloadAsync(url, tmpFile.uri);
+          if (
+            !res ||
+            (res.status != null && (res.status < 200 || res.status >= 300))
+          ) {
+            throw new Error(`HTTP ${res?.status ?? "unknown"}`);
+          }
+          break;
+        } catch (err: any) {
+          const status = extractHttpStatus(err);
+          if (
+            !triedRefresh &&
+            (status === 403 || status === 404) &&
+            s.vkToken &&
+            s.peerId
+          ) {
+            triedRefresh = true;
+            const fresh = await refreshDocUrl(
+              s.vkToken,
+              Number(s.peerId),
+              item.msgId,
+              item.docKey,
+            );
+            if (fresh && fresh !== url) {
+              await updateCloudDocUrls([
+                { docKey: item.docKey, url: fresh },
+              ]);
+              url = fresh;
+              continue;
+            }
+          }
+          throw err;
+        }
+      }
+      if (!(await fileExistsAsync(tmpFile.uri))) {
+        throw new Error("Файл не был скачан.");
+      }
+      localUri = normalizeLocalUri(tmpFile.uri);
+    }
+    localFileUri = localUri;
+  }
+
+  if (!localFileUri) {
+    throw new Error("Не удалось подготовить файл для открытия.");
+  }
+  return { localFileUri, mimeType, uti };
+}
+
+/**
+ * file:// → content:// (через FileProvider в Paths.cache) для безопасной
+ * отдачи сторонним приложениям на Android.
+ */
+async function toSharableContentUri(localFileUri: string): Promise<string> {
+  if (localFileUri.startsWith("content://")) return localFileUri;
+  try {
+    const contentUri = new File(localFileUri).contentUri;
+    if (contentUri) return contentUri;
+  } catch {}
+  return await LegacyFS.getContentUriAsync(localFileUri);
 }
 
 function ZoomableImage({
@@ -754,7 +938,9 @@ export default function ViewerScreen() {
   const [menuAnchor, setMenuAnchor] = useState<{ top: number; right: number } | null>(null);
   // Снимок элемента на момент открытия меню — пункты меню работают с ним, а не
   // с текущим слайдом (пользователь мог листать, пока меню открыто).
-  const menuItemRef = useRef<ViewerItem | null>(null);
+  // Состояние вместо ref: значение читается при рендере пунктов меню (что
+  // запрещено для ref.current), а пишется только в обработчике открытия меню.
+  const [menuItemSnapshot, setMenuItemSnapshot] = useState<ViewerItem | null>(null);
   const moreBtnRef = useRef<ViewInstance | null>(null);
   // URI, которые уже успешно загрузили onLoad в текущей сессии просмотра —
   // для них не показываем плашку «Зарзагрузка оригала…» и не сбрасываем
@@ -772,7 +958,9 @@ export default function ViewerScreen() {
   // свою актуальную ссылку.
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const resolvedUrlsRef = useRef(resolvedUrls);
-  resolvedUrlsRef.current = resolvedUrls;
+  useEffect(() => {
+    resolvedUrlsRef.current = resolvedUrls;
+  });
   // Ошибки загрузки по ключу слайда; оверлей с «Повторить» показывается только
   // для текущего слайда — ошибки неактивных слайдов записываются, но не всплывают.
   const [slideErrors, setSlideErrors] = useState<Record<string, string>>({});
@@ -1388,7 +1576,7 @@ export default function ViewerScreen() {
 
   const openShareMenu = useCallback(() => {
     if (!current) return;
-    menuItemRef.current = current;
+    setMenuItemSnapshot(current);
     const btn = moreBtnRef.current;
     if (btn) {
       // Координаты кнопки в окне — меню позиционируем относительно всего
@@ -1396,7 +1584,7 @@ export default function ViewerScreen() {
       btn.measureInWindow((x, y, w, h) => {
         let top = y + h + 6;
         // Убедимся, что меню целиком помещается на экране.
-        const maxTop = Math.max(0, height - 50);
+        const maxTop = Math.max(0, height - 110);
         if (top > maxTop) top = maxTop;
         if (top < 0) top = 0;
         setMenuAnchor({ top, right: 12 });
@@ -1415,13 +1603,53 @@ export default function ViewerScreen() {
    * могут читать content:// URI асинхронно уже после возврата управления.
    * Старые файлы в share_tmp чистятся перед каждой новой отправкой.
    */
-  const handleSendFile = useCallback(async () => {
-    const item = menuItemRef.current;
-    closeShareMenu();
-    if (!item) return;
-
+  const handleOpenWith = async (item: ViewerItem) => {
     setSharing(true);
-    let localFileUri: string | null = null;
+    try {
+      const { localFileUri, mimeType, uti } = await prepareLocalFileForExternalApp(
+        item,
+      );
+      if (Platform.OS === "android") {
+        const contentUri = await toSharableContentUri(localFileUri);
+        await openFileWithChooser(
+          contentUri,
+          mimeType,
+          `Открыть ${item.title}`,
+        );
+      } else {
+        const Sharing = await import("expo-sharing");
+        const isAvailable = await Sharing.isAvailableAsync();
+        if (!isAvailable) {
+          Alert.alert(
+            "Недоступно",
+            "Открытие файла во внешнем приложении не поддерживается.",
+          );
+          return;
+        }
+        await Sharing.shareAsync(localFileUri, {
+          mimeType: mimeType === "*/*" ? "application/octet-stream" : mimeType,
+          ...(uti ? { UTI: uti } : {}),
+          dialogTitle: item.title,
+        });
+      }
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (/cancel/i.test(msg)) return;
+      if (/No Activity found|ActivityNotFoundException/i.test(msg)) {
+        Alert.alert(
+          "Нет приложения",
+          "На устройстве не найдено приложение для открытия этого типа файлов.",
+        );
+        return;
+      }
+      Alert.alert("Не удалось открыть файл", msg);
+    } finally {
+      setSharing(false);
+    }
+  };
+
+  const handleSendFile = async (item: ViewerItem) => {
+    setSharing(true);
     try {
       // expo-sharing загружается лениво: маршрут не должен падать на старых
       // сборках без нативного модуля ExpoSharing.
@@ -1445,108 +1673,12 @@ export default function ViewerScreen() {
         return;
       }
 
-      const safeName = getSafeDownloadName(item.title, item.ext);
-      const rawExt = (item.ext || extFromName(item.title) || "")
-        .replace(/^\./, "")
-        .toLowerCase();
-      const { mimeType, uti } = mimeTypeFor(rawExt);
-
-      // Чистим старые временные файлы перед подготовкой новой отправки.
-      await cleanupShareTmp();
-
-      if (item.isLocal) {
-        // Локальный файл: копируем во временную папку кэша под безопасным
-        // именем — FileProvider на Android надёжно отдаёт такой файл даже для
-        // путей на внешней памяти и имён с # / %.
-        if (item.url.startsWith("file://")) {
-          localFileUri = await copyToShareTmp(item.url, safeName);
-        } else {
-          // content:// и др. валидные URI отдаём как есть.
-          localFileUri = item.url;
-        }
-      } else {
-        // Облачный файл: отдаём уже скачанную копию — без лишнего трафика.
-        let localUri: string | null = null;
-        if (item.docKey) {
-          const status = await getDocDeviceStatus(item.docKey);
-          if (
-            status.onDevice &&
-            status.localUri &&
-            status.localUri.startsWith("file://") &&
-            (await fileExistsAsync(status.localUri))
-          ) {
-            localUri = await copyToShareTmp(
-              toFileUri(status.localUri),
-              safeName,
-            );
-          }
-        }
-        if (!localUri) {
-          if (!item.docKey || !item.msgId) {
-            throw new Error(
-              "Не удалось подготовить файл облака для отправки.",
-            );
-          }
-          const s = await loadSettings();
-          let url = item.url;
-          let triedRefresh = false;
-          ensureShareTmpDir();
-          const tmpDir = getShareTmpDir();
-          const tmpFile = new File(tmpDir, safeName);
-          try {
-            if (tmpFile.exists) tmpFile.delete();
-          } catch {}
-          for (;;) {
-            try {
-              const res = await LegacyFS.downloadAsync(url, tmpFile.uri);
-              if (
-                !res ||
-                (res.status != null && (res.status < 200 || res.status >= 300))
-              ) {
-                throw new Error(`HTTP ${res?.status ?? "unknown"}`);
-              }
-              break;
-            } catch (err: any) {
-              const status = extractHttpStatus(err);
-              if (
-                !triedRefresh &&
-                (status === 403 || status === 404) &&
-                s.vkToken &&
-                s.peerId
-              ) {
-                // Механизм обновления протухшей ссылки, как в downloadCloudDoc.
-                triedRefresh = true;
-                const fresh = await refreshDocUrl(
-                  s.vkToken,
-                  Number(s.peerId),
-                  item.msgId,
-                  item.docKey,
-                );
-                if (fresh && fresh !== url) {
-                  await updateCloudDocUrls([
-                    { docKey: item.docKey, url: fresh },
-                  ]);
-                  url = fresh;
-                  continue;
-                }
-              }
-              throw err;
-            }
-          }
-          if (!(await fileExistsAsync(tmpFile.uri))) {
-            throw new Error("Файл не был скачан.");
-          }
-          localUri = normalizeLocalUri(tmpFile.uri);
-        }
-        localFileUri = localUri;
-      }
-
-      if (!localFileUri) {
-        throw new Error("Не удалось подготовить файл для отправки.");
-      }
+      const { localFileUri, mimeType, uti } = await prepareLocalFileForExternalApp(
+        item,
+      );
 
       await Sharing.shareAsync(localFileUri, {
-        mimeType,
+        mimeType: mimeType === "*/*" ? "application/octet-stream" : mimeType,
         ...(uti ? { UTI: uti } : {}),
         dialogTitle: item.title,
       });
@@ -1558,9 +1690,8 @@ export default function ViewerScreen() {
       Alert.alert("Ошибка отправки", msg);
     } finally {
       setSharing(false);
-      menuItemRef.current = null;
     }
-  }, [closeShareMenu]);
+  };
 
   if (!current) {
     return (
@@ -1588,16 +1719,57 @@ export default function ViewerScreen() {
   // добавьте новый объект с id/label/icon/onPress (и при besoin disabled/danger).
   const shareMenuItems = [
     {
+      id: "open_with",
+      label: "Открыть как",
+      icon: "open-outline",
+      disabled: sharing,
+      danger: false,
+    },
+    {
       id: "send",
       label: "Отправить",
       icon: "share-social",
       disabled: sharing,
       danger: false,
-      onPress: handleSendFile,
     },
-    // Пример нового пункта:
-    // { id: "copy", label: "Скопировать путь", icon: "clipboard-outline", onPress: handleCopyPath },
   ] as const;
+
+  // Выносим за границу JSX, чтобы компилятор React не считал элементы
+  // массива за значения ref во время рендера.
+  const shareMenuRows = shareMenuItems.map((menuItem, index) => (
+    <Pressable
+      key={menuItem.id}
+      style={[
+        styles.shareMenuRow,
+        index === shareMenuItems.length - 1 && { borderBottomWidth: 0 },
+        menuItem.disabled && styles.shareMenuRowDisabled,
+      ]}
+      onPress={() => {
+        const item = menuItemSnapshot;
+        closeShareMenu();
+        if (!item) return;
+        setSharing(true);
+        if (menuItem.id === "open_with") void handleOpenWith(item);
+        else void handleSendFile(item);
+      }}
+      disabled={menuItem.disabled}
+    >
+      <Ionicons
+        name={menuItem.icon}
+        size={18}
+        color={menuItem.disabled ? "#8b97a8" : "#f0f4f8"}
+      />
+      <Text
+        style={[
+          styles.shareMenuLabel,
+          menuItem.disabled && { color: "#8b97a8" },
+          menuItem.danger && { color: "#ff7878" },
+        ]}
+      >
+        {menuItem.label}
+      </Text>
+    </Pressable>
+  ));
 
   return (
     <View style={styles.root}>
@@ -1950,35 +2122,7 @@ export default function ViewerScreen() {
                 { top: menuAnchor.top, right: menuAnchor.right },
               ]}
             >
-              {shareMenuItems.map((item) => (
-                <Pressable
-                  key={item.id}
-                  style={[
-                    styles.shareMenuRow,
-                    item.disabled && styles.shareMenuRowDisabled,
-                  ]}
-                  onPress={() => {
-                    closeShareMenu();
-                    void item.onPress();
-                  }}
-                  disabled={item.disabled}
-                >
-                  <Ionicons
-                    name={item.icon}
-                    size={18}
-                    color={item.disabled ? "#8b97a8" : "#f0f4f8"}
-                  />
-                  <Text
-                    style={[
-                      styles.shareMenuLabel,
-                      item.disabled && { color: "#8b97a8" },
-                      item.danger && { color: "#ff7878" },
-                    ]}
-                  >
-                    {item.label}
-                  </Text>
-                </Pressable>
-              ))}
+              {shareMenuRows}
             </View>
           )}
         </View>

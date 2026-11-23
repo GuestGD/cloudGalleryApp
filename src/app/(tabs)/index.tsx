@@ -173,6 +173,114 @@ function readFileStatSync(
   return { size: Math.max(0, size), mtimeSec };
 }
 
+/**
+ * Статистика папки: количество файлов, суммарный размер и сколько файлов уже
+ * есть в облаке.
+ */
+interface DirStats {
+  filesCount: number;
+  totalBytes: number;
+  inCloudCount: number;
+}
+
+const MAX_DIR_DEPTH = 32;
+
+function formatFilesCount(count: number): string {
+  const mod100 = count % 100;
+  const mod10 = count % 10;
+  if (mod100 >= 11 && mod100 <= 19) return `${count} файлов`;
+  if (mod10 === 1) return `${count} файл`;
+  if (mod10 >= 2 && mod10 <= 4) return `${count} файла`;
+  return `${count} файлов`;
+}
+
+function parentFolderPathFromUri(uri: string): string {
+  const path = toLocalPath(uri).replace(/\/+$/, "");
+  const idx = path.lastIndexOf("/");
+  return idx > 0 ? path.slice(0, idx) : ROOT_PATH;
+}
+
+/**
+ * Рекурсивно собирает все не-скрытые файлы внутри папки (или только статистику).
+ * Системные/ограниченные подпапки (Android/data и т.п.) пропускаются через
+ * try/catch, циклы и предельная глубина отсекаются, UI-поток разгружается
+ * через yieldToUi каждые 80 обработанных файлов.
+ */
+async function collectDirFilesRecursive(
+  rootDirUri: string,
+  rootDirPath: string,
+  shouldStop?: () => boolean,
+): Promise<MediaEntry[]> {
+  const result: MediaEntry[] = [];
+  const visited = new Set<string>();
+  const stack: { uri: string; path: string; depth: number }[] = [
+    { uri: rootDirUri, path: rootDirPath.replace(/\/+$/, ""), depth: 0 },
+  ];
+  let processed = 0;
+
+  while (stack.length > 0) {
+    if (shouldStop?.()) break;
+    const current = stack.pop()!;
+    const key = localUriKey(current.uri);
+    if (!key || visited.has(key) || current.depth > MAX_DIR_DEPTH) continue;
+    visited.add(key);
+
+    let entries: (Directory | File)[];
+    try {
+      const dir = new Directory(current.uri);
+      if (!dir.exists) continue;
+      entries = dir.list();
+    } catch {
+      continue;
+    }
+
+    for (const item of entries) {
+      if (shouldStop?.()) break;
+      if (++processed % 80 === 0) await yieldToUi();
+      if (item.name.startsWith(".")) continue;
+
+      if (item instanceof Directory) {
+        stack.push({
+          uri: item.uri,
+          path: `${current.path}/${item.name}`,
+          depth: current.depth + 1,
+        });
+      } else if (item instanceof File) {
+        try {
+          if (!item.exists) continue;
+          const ext = getExt(item.name);
+          const syncStat = readFileStatSync(item);
+          let size = 0;
+          let mtimeSec = 0;
+          if (syncStat) {
+            size = syncStat.size;
+            mtimeSec = syncStat.mtimeSec;
+          } else {
+            const info = await LegacyFS.getInfoAsync(item.uri);
+            if (shouldStop?.()) break;
+            if (!info.exists) continue;
+            const raw = Number(info.modificationTime ?? 0);
+            mtimeSec = raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+            size = Number(info.size ?? 0);
+          }
+          result.push({
+            name: item.name,
+            path: `${current.path}/${item.name}`,
+            uri: item.uri,
+            ext,
+            size,
+            mtimeSec,
+            isVideo: VIDEO_EXTS.has(ext),
+            isPhoto: PHOTO_EXTS.has(ext),
+          });
+        } catch {}
+      }
+    }
+  }
+
+  return result;
+}
+
 /** Максимум папок в LRU-кэше сканирования (P-07). */
 const MAX_FOLDER_CACHE = 8;
 
@@ -466,9 +574,13 @@ export default function DeviceTabScreen() {
   const sortBtnRef = useRef<ViewInstance | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [selectMode, setSelectMode] = useState(false);
+  const [selectedDirs, setSelectedDirs] = useState<Set<string>>(new Set());
+  const [selectedDirMedia, setSelectedDirMedia] = useState<MediaEntry[]>([]);
+  const [resolvingSelectedDirs, setResolvingSelectedDirs] = useState(false);
   const [hasAccess, setHasAccess] = useState(true);
   const [loadingFolder, setLoadingFolder] = useState(false);
   const [error, setError] = useState("");
+  const [dirStats, setDirStats] = useState<Map<string, DirStats>>(new Map());
 
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
@@ -483,6 +595,53 @@ export default function DeviceTabScreen() {
   // сканирования/выгрузки не подменяли список чужой папки (B-07).
   const currentPathRef = useRef(currentPath);
   const uploadingRef = useRef(false);
+  // Статистика папок (размер/количество/в облаке), ключ — путь папки.
+  const dirStatsCacheRef = useRef<Map<string, DirStats>>(new Map());
+  // Счётчики выделения для синхронизации selectMode между файлами и папками
+  // без лишних рендеров.
+  const selectedCountRef = useRef(selected.size);
+  const selectedDirsCountRef = useRef(selectedDirs.size);
+
+  // Счётчики выделения читаются в обработчиках (setSelected.setSelectedDirs
+  // апдейтеры), где состояние уже неактуально — синхронизируем refs после
+  // рендера, так как доступ к ref.current во время рендера запрещён.
+  useEffect(() => {
+    selectedCountRef.current = selected.size;
+  });
+  useEffect(() => {
+    selectedDirsCountRef.current = selectedDirs.size;
+  });
+
+  const clearSelection = useCallback(() => {
+    setSelectMode(false);
+    setSelected(new Set());
+    setSelectedDirs(new Set());
+    setSelectedDirMedia([]);
+  }, []);
+
+  const toggleItem = useCallback((uri: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(uri)) next.delete(uri);
+      else next.add(uri);
+      if (next.size === 0 && selectedDirsCountRef.current === 0) {
+        setSelectMode(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleDir = useCallback((dirPath: string) => {
+    setSelectedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      if (next.size === 0 && selectedCountRef.current === 0) {
+        setSelectMode(false);
+      }
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     currentPathRef.current = currentPath;
@@ -637,6 +796,10 @@ export default function DeviceTabScreen() {
       const myScanId = ++scanIdRef.current;
       setLoadingFolder(true);
       setError("");
+      if (forceRescan) {
+        dirStatsCacheRef.current.clear();
+        setDirStats(new Map());
+      }
 
       await new Promise((r) => setTimeout(r, 0));
       if (
@@ -761,18 +924,16 @@ export default function DeviceTabScreen() {
       return;
     }
     currentPathRef.current = path;
-    setSelectMode(false);
-    setSelected(new Set());
+    clearSelection();
     setShowScrollTop(false);
     setDirs([]);
     setMedia([]);
     setCurrentPath(path);
-  }, []);
+  }, [clearSelection]);
 
   const goUp = useCallback(() => {
     if (selectMode) {
-      setSelectMode(false);
-      setSelected(new Set());
+      clearSelection();
       return true;
     }
     if (currentPath === ROOT_PATH) return false;
@@ -780,7 +941,7 @@ export default function DeviceTabScreen() {
       currentPath.slice(0, currentPath.lastIndexOf("/")) || ROOT_PATH;
     navigateTo(parent.length < ROOT_PATH.length ? ROOT_PATH : parent);
     return true;
-  }, [currentPath, navigateTo, selectMode]);
+  }, [currentPath, navigateTo, selectMode, clearSelection]);
 
   useFocusEffect(
     useCallback(() => {
@@ -912,18 +1073,24 @@ export default function DeviceTabScreen() {
   }, []);
 
   // Производные списки считаются один раз на изменение выделения (P-14).
+  // В выделение попадают и файлы из выделенных папок (без дублей по ключу URI).
+  const selectedMedia = useMemo(() => {
+    const byKey = new Map<string, MediaEntry>();
+    for (const m of visibleMedia) {
+      if (selected.has(m.uri)) byKey.set(localUriKey(m.uri), m);
+    }
+    for (const m of selectedDirMedia) {
+      const k = localUriKey(m.uri);
+      if (!byKey.has(k)) byKey.set(k, m);
+    }
+    return Array.from(byKey.values());
+  }, [visibleMedia, selected, selectedDirMedia]);
+
   const selectedBytes = useMemo(
-    () =>
-      visibleMedia
-        .filter((m) => selected.has(m.uri))
-        .reduce((acc, m) => acc + m.size, 0),
-    [visibleMedia, selected],
+    () => selectedMedia.reduce((acc, m) => acc + m.size, 0),
+    [selectedMedia],
   );
 
-  const selectedMedia = useMemo(
-    () => visibleMedia.filter((m) => selected.has(m.uri)),
-    [visibleMedia, selected],
-  );
   const toUpload = useMemo(
     () => selectedMedia.filter((m) => !isInCloud(cloudMatch, m)),
     [selectedMedia, cloudMatch],
@@ -971,15 +1138,91 @@ export default function DeviceTabScreen() {
     setShowScrollTop(false);
   }, []);
 
-  const toggleItem = useCallback((uri: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(uri)) next.delete(uri);
-      else next.add(uri);
-      if (next.size === 0) setSelectMode(false);
-      return next;
-    });
-  }, []);
+  // Асинхронно собираем файлы внутри выделенных папок (с защитой от отмены).
+  // setTimeout вызывает setState не синхронно в теле эффекта.
+  useEffect(() => {
+    let cancelled = false;
+
+    const timer = setTimeout(() => {
+      if (selectedDirs.size === 0) {
+        setSelectedDirMedia([]);
+        setResolvingSelectedDirs(false);
+        return;
+      }
+      setResolvingSelectedDirs(true);
+
+      const chosenDirs = dirs.filter((d) => selectedDirs.has(d.path));
+      (async () => {
+        const collected: MediaEntry[] = [];
+        for (const d of chosenDirs) {
+          if (cancelled) return;
+          const items = await collectDirFilesRecursive(
+            d.uri,
+            d.path,
+            () => cancelled,
+          );
+          collected.push(...items);
+        }
+        if (!cancelled && mountedRef.current) {
+          setSelectedDirMedia(collected);
+          setResolvingSelectedDirs(false);
+        }
+      })();
+    }, 0);
+
+    return () => {
+      clearTimeout(timer);
+      cancelled = true;
+    };
+  }, [selectedDirs, dirs]);
+
+  // Подсчитываем статистику папок текущего экрана после их отображения.
+  useEffect(() => {
+    let cancelled = false;
+
+    const run = async () => {
+      const dirsToMeasure = dirs.filter(
+        (d) => !dirStatsCacheRef.current.has(d.path),
+      );
+      if (dirsToMeasure.length === 0) return;
+
+      await runPool(dirsToMeasure, 2, async (d) => {
+        if (cancelled) return;
+        const items = await collectDirFilesRecursive(d.uri, d.path, () => cancelled);
+        if (cancelled) return;
+
+        let inCloudCount = 0;
+        for (const item of items) {
+          if (isInCloud(cloudMatch, item)) inCloudCount++;
+        }
+
+        // Не пишем состояние, если пользователь ушёл из папки или экран размонтирован.
+        if (
+          !cancelled &&
+          mountedRef.current &&
+          currentPathRef.current === currentPath
+        ) {
+          const stat: DirStats = {
+            filesCount: items.length,
+            totalBytes: items.reduce((acc, m) => acc + m.size, 0),
+            inCloudCount,
+          };
+          dirStatsCacheRef.current.set(d.path, stat);
+          setDirStats((prev) => {
+            const next = new Map(prev);
+            next.set(d.path, stat);
+            return next;
+          });
+        }
+      });
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [dirs, cloudMatch, currentPath]);
 
   const selectNext10 = useCallback(() => {
     if (uploading || uploadingRef.current) return;
@@ -1026,7 +1269,7 @@ export default function DeviceTabScreen() {
   };
 
   const handleUploadSelected = async () => {
-    const chosen = sortedMedia.filter((m) => selected.has(m.uri));
+    const chosen = selectedMedia;
     if (!chosen.length) return;
 
     const s = await loadSettings();
@@ -1064,8 +1307,7 @@ export default function DeviceTabScreen() {
 
     try {
       setUploading(true);
-      setSelectMode(false);
-      setSelected(new Set());
+      clearSelection();
 
       // Помечаем все выгружаемые файлы в реестре синхронно — плитки сразу
       // получают индикатор и блокируются от открытия/выделения.
@@ -1107,7 +1349,7 @@ export default function DeviceTabScreen() {
                 ext: item.ext,
                 size: item.size,
                 mtimeSec: item.mtimeSec,
-                folderPath: currentPath,
+                folderPath: parentFolderPathFromUri(item.uri),
               },
               s,
               {
@@ -1164,12 +1406,16 @@ export default function DeviceTabScreen() {
         setUploading(false);
         setUploadStatus("");
         setUploadPct(0);
-        setSelectMode(false);
-        setSelected(new Set());
+        clearSelection();
       }
       // Файлы остаются на своих местах: достаточно обновить связи из БД без
       // повторного сканирования папки с диска.
       await loadUploadedLocal();
+
+      // Статистика папок могла устареть после выгрузки — сбрасываем кэш,
+      // чтобы пересчиталась при следующем отображении/сканировании.
+      dirStatsCacheRef.current.clear();
+      if (mountedRef.current) setDirStats(new Map());
 
       // Снимаем блокировку с выгруженных плиток после обновления статусов
       // облака и перед финальным алертом.
@@ -1196,7 +1442,7 @@ export default function DeviceTabScreen() {
   };
 
   const handleBatchDeleteLocal = async () => {
-    if (toDeleteLocal.length === 0) return;
+    if (toDeleteLocal.length === 0 && selectedDirs.size === 0) return;
     const confirmed = await new Promise<boolean>((resolve) => {
       Alert.alert(
         "Удалить с устройства?",
@@ -1214,6 +1460,27 @@ export default function DeviceTabScreen() {
       );
     });
     if (!confirmed) return;
+
+    // Если выделены папки, предупреждаем: удалятся только файлы, уже есть в
+    // облаке; невыгруженные файлы и непустые папки останутся на устройстве.
+    if (selectedDirs.size > 0 && selectedMedia.length > toDeleteLocal.length) {
+      const confirmedDirs = await new Promise<boolean>((resolve) => {
+        Alert.alert(
+          "Удалить только загруженные файлы?",
+          `Будут удалены только файлы, уже сохранённые в облаке (${toDeleteLocal.length}).\nНевыгруженные файлы (${selectedMedia.length - toDeleteLocal.length}) и непустые папки останутся на устройстве.`,
+          [
+            { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
+            {
+              text: "Удалить",
+              style: "destructive",
+              onPress: () => resolve(true),
+            },
+          ],
+          { cancelable: true, onDismiss: () => resolve(false) },
+        );
+      });
+      if (!confirmedDirs) return;
+    }
 
     let deleted = 0;
     let failed = 0;
@@ -1260,12 +1527,27 @@ export default function DeviceTabScreen() {
       } catch {}
     }
 
+    // Выбранные папки удаляем, если они опустели — от самых глубоких к корневым.
+    if (selectedDirs.size > 0) {
+      const dirsToRemove = [...dirs]
+        .filter((d) => selectedDirs.has(d.path))
+        .sort((a, b) => b.path.length - a.path.length);
+      for (const d of dirsToRemove) {
+        try {
+          const dir = new Directory(d.uri);
+          if (dir.exists && dir.list().length === 0) {
+            dir.delete();
+          }
+        } catch {}
+      }
+    }
+
     scanCacheRef.current.delete(currentPath);
+    dirStatsCacheRef.current.clear();
     await readFolder(currentPath, true);
     await loadUploadedLocal();
     if (!mountedRef.current) return;
-    setSelectMode(false);
-    setSelected(new Set());
+    clearSelection();
     Alert.alert(
       "Готово",
       `Удалено с устройства: ${deleted}${failed ? `, ошибок: ${failed}` : ""}`,
@@ -1287,22 +1569,60 @@ export default function DeviceTabScreen() {
     () =>
       dirs.length > 0 ? (
         <View style={styles.dirsWrap}>
-          {dirs.map((d) => (
-            <Pressable
-              key={d.path}
-              style={styles.dirRow}
-              onPress={() => navigateTo(d.path)}
-            >
-              <Ionicons name="folder" size={20} color="#e8b84b" />
-              <Text style={styles.dirName} numberOfLines={1}>
-                {d.name}
-              </Text>
-              <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
-            </Pressable>
-          ))}
+          {dirs.map((d) => {
+            const isDirSelected = selectedDirs.has(d.path);
+            const stat = dirStats.get(d.path);
+            const allInCloud = Boolean(
+              stat && stat.filesCount > 0 && stat.inCloudCount === stat.filesCount,
+            );
+            return (
+              <Pressable
+                key={d.path}
+                style={[styles.dirRow, isDirSelected && styles.dirRowSelected]}
+                onPress={() => {
+                  if (uploading || uploadingRef.current) return;
+                  if (selectMode) toggleDir(d.path);
+                  else navigateTo(d.path);
+                }}
+                onLongPress={() => {
+                  if (uploading || uploadingRef.current) return;
+                  setSelectMode(true);
+                  toggleDir(d.path);
+                }}
+              >
+                <Ionicons name="folder" size={22} color="#e8b84b" />
+                <View style={styles.dirTextWrap}>
+                  <Text style={styles.dirName} numberOfLines={1}>
+                    {d.name}
+                  </Text>
+                  <Text style={styles.dirMeta} numberOfLines={1}>
+                    {stat
+                      ? stat.filesCount === 0
+                        ? "Пустая папка"
+                        : `${formatFilesCount(stat.filesCount)} · ${formatBytes(
+                            stat.totalBytes,
+                          )}`
+                      : "Подсчёт..."}
+                  </Text>
+                </View>
+                {allInCloud ? (
+                  <Ionicons name="cloud-done" size={16} color="#4cd97b" />
+                ) : null}
+                {selectMode ? (
+                  <View style={[styles.dirCheckMark, isDirSelected && styles.checkMarkActive]}>
+                    {isDirSelected ? (
+                      <Ionicons name="checkmark" size={14} color="#fff" />
+                    ) : null}
+                  </View>
+                ) : (
+                  <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
+                )}
+              </Pressable>
+            );
+          })}
         </View>
       ) : null,
-    [dirs, navigateTo],
+    [dirs, navigateTo, selectMode, selectedDirs, dirStats, toggleDir, uploading],
   );
 
   const renderMediaItem = useCallback(
@@ -1521,7 +1841,9 @@ export default function DeviceTabScreen() {
           data={visibleMedia}
           numColumns={3}
           contentContainerStyle={
-            !uploading && selectMode && selected.size > 0
+            !uploading &&
+            selectMode &&
+            (selected.size > 0 || selectedDirs.size > 0)
               ? styles.listContentSelecting
               : styles.listContent
           }
@@ -1544,26 +1866,35 @@ export default function DeviceTabScreen() {
         <ScrollToTopButton visible={showScrollTop} onPress={scrollToTop} />
       </View>
 
-      {!uploading && selectMode && selected.size > 0 ? (
+      {!uploading &&
+      selectMode &&
+      (selected.size > 0 || selectedDirs.size > 0) ? (
         <View style={styles.bottomBar}>
           <Text style={styles.bottomTitle} numberOfLines={1}>
-            Выбрано: {selected.size} · {formatBytes(selectedBytes)}
+            {selectedDirs.size > 0
+              ? selected.size > 0
+                ? `Папок: ${selectedDirs.size}, файлов: ${selected.size} (всего ${selectedMedia.length}) · ${formatBytes(selectedBytes)}`
+                : `Папок: ${selectedDirs.size} · ${formatFilesCount(selectedMedia.length)} · ${formatBytes(selectedBytes)}`
+              : `Выбрано: ${selected.size} · ${formatBytes(selectedBytes)}`}
           </Text>
+          {resolvingSelectedDirs ? (
+            <ActivityIndicator size="small" color="#4ea1ff" />
+          ) : null}
           <Pressable
             style={styles.cancelBtn}
-            onPress={() => {
-              setSelectMode(false);
-              setSelected(new Set());
-            }}
-            disabled={uploading}
+            onPress={() => clearSelection()}
+            disabled={uploading || resolvingSelectedDirs}
           >
             <Text style={styles.btnTxt}>Отмена</Text>
           </Pressable>
           {toDeleteLocal.length > 0 ? (
             <Pressable
-              style={[styles.deleteBtn, uploading && styles.btnDisabled]}
+              style={[
+                styles.deleteBtn,
+                (uploading || resolvingSelectedDirs) && styles.btnDisabled,
+              ]}
               onPress={handleBatchDeleteLocal}
-              disabled={uploading}
+              disabled={uploading || resolvingSelectedDirs}
             >
               <Ionicons name="trash-outline" size={16} color="#fff" />
               <Text style={styles.btnTxt} numberOfLines={1}>
@@ -1573,9 +1904,12 @@ export default function DeviceTabScreen() {
           ) : null}
           {toUpload.length > 0 ? (
             <Pressable
-              style={[styles.uploadBtn, uploading && styles.btnDisabled]}
+              style={[
+                styles.uploadBtn,
+                (uploading || resolvingSelectedDirs) && styles.btnDisabled,
+              ]}
               onPress={handleUploadSelected}
-              disabled={uploading}
+              disabled={uploading || resolvingSelectedDirs}
             >
               <Ionicons name="cloud-upload" size={16} color="#fff" />
               <Text style={styles.btnTxt} numberOfLines={1}>
@@ -1688,6 +2022,9 @@ const styles = StyleSheet.create({
     borderBottomColor: "#181e28",
   },
   dirName: { color: "#e5ecf5", fontSize: 14, flex: 1 },
+  dirRowSelected: { backgroundColor: "rgba(45, 127, 249, 0.12)" },
+  dirTextWrap: { flex: 1, minWidth: 0 },
+  dirMeta: { color: "#a5b1c2", fontSize: 12 },
   tile: {
     flex: 1,
     backgroundColor: "#171c26",
@@ -1761,6 +2098,14 @@ const styles = StyleSheet.create({
   checkMarkActive: {
     backgroundColor: "#2d7ff9",
     borderColor: "#2d7ff9",
+  },
+  dirCheckMark: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    alignItems: "center",
+    justifyContent: "center",
   },
   badge: {
     position: "absolute",
