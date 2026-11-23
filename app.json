@@ -45,7 +45,10 @@
       [
         "expo-media-library",
         {
-          "granularPermissions": ["photo", "video"]
+          "granularPermissions": [
+            "photo",
+            "video"
+          ]
         }
       ],
       "./plugins/withStorageAccess",
@@ -58,7 +61,16 @@
       ],
       "expo-secure-store",
       "expo-sharing",
-      "expo-localization"
+      "expo-localization",
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "enableMinifyInReleaseBuilds": true
+          }
+        }
+      ],
+      "./plugins/withReleaseBuildConfig"
     ],
     "experiments": {
       "typedRoutes": true,

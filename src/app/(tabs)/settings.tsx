@@ -3,6 +3,7 @@ import * as IntentLauncher from "expo-intent-launcher";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { useEffect, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
   Linking,
   PermissionsAndroid,
@@ -12,6 +13,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  View,
 } from "react-native";
 import {
   clearCloudDocs,
@@ -19,7 +21,7 @@ import {
   loadSettings,
   saveSettings,
 } from "../../lib/db";
-import { detectPeerId, fetchGroupInfo, fetchPeerLabel } from "../../lib/vk";
+import { fetchGroupInfo, fetchPeerLabel } from "../../lib/vk";
 
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
 const APP_PACKAGE =
@@ -35,20 +37,20 @@ export function sanitizeGroupId(raw: string): string {
 }
 
 /**
- * peer_id: пустая строка (автоопределение) либо целое положительное число.
- * Текст, отрицательные числа и лишние символы отклоняются (S-01).
+ * peer_id (ID пользователя ВК): обязательное целое положительное число.
+ * Пустое значение, текст, отрицательные числа и лишние символы отклоняются (S-01).
  */
 export function sanitizePeerId(raw: string): string {
   const value = String(raw ?? "").trim();
-  if (!value) return "";
+  if (!value) {
+    throw new Error("Укажи ID пользователя ВК (peer_id)");
+  }
   if (!/^\d+$/.test(value)) {
-    throw new Error(
-      "peer_id должен быть целым положительным числом или пустым (автоопределение)",
-    );
+    throw new Error("ID пользователя (peer_id) должен содержать только цифры");
   }
   const num = Number(value);
   if (!Number.isSafeInteger(num) || num <= 0) {
-    throw new Error("peer_id должен быть целым положительным числом");
+    throw new Error("ID пользователя (peer_id) должен быть положительным числом");
   }
   return String(num);
 }
@@ -59,17 +61,35 @@ export default function SettingsScreen() {
   const [peerId, setPeerId] = useState("");
   const [jsonInput, setJsonInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [loadedGroupId, setLoadedGroupId] = useState("");
   const [loadedPeerId, setLoadedPeerId] = useState("");
 
   useEffect(() => {
-    loadSettings().then((s) => {
-      setVkToken(s.vkToken);
-      setGroupId(s.groupId);
-      setPeerId(s.peerId);
-      setLoadedGroupId(s.groupId);
-      setLoadedPeerId(s.peerId);
-    });
+    let cancelled = false;
+    loadSettings()
+      .then((s) => {
+        if (cancelled) return;
+        setVkToken(s.vkToken);
+        setGroupId(s.groupId);
+        setPeerId(s.peerId);
+        setLoadedGroupId(s.groupId);
+        setLoadedPeerId(s.peerId);
+      })
+      .catch((error: any) => {
+        if (!cancelled) {
+          Alert.alert(
+            "Ошибка загрузки настроек",
+            error?.message ?? String(error),
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleImportJson = () => {
@@ -126,12 +146,24 @@ export default function SettingsScreen() {
   };
 
   /** Подтверждение получателя: файлы уйдут именно в этот диалог (S-01). */
-  const confirmPeer = async (token: string, peer: string) => {
+  const confirmPeer = async (
+    token: string,
+    peer: string,
+    currentGroupId: string,
+  ) => {
     const label = await fetchPeerLabel(token, Number(peer));
+    const sameAsGroupNote =
+      peer === currentGroupId
+        ? "\n\n⚠️ Указанный ID совпадает с ID группы — убедись, что здесь введён именно цифровой ID твоей личной страницы ВК."
+        : "";
+    const recipientLine = label
+      ? `Файлы будут отправляться пользователю/в диалог: ${label} (ID: ${peer}).`
+      : `Не удалось получить имя получателя (ID: ${peer}). Проверь, что ID указан верно.`;
+
     return new Promise<boolean>((resolve) => {
       Alert.alert(
         "Подтверди получателя",
-        `Файлы будут отправляться в диалог: ${label ?? "неизвестный диалог"} (peer_id: ${peer}). Сохранить?`,
+        `${recipientLine}${sameAsGroupNote}\n\nСохранить?`,
         [
           { text: "Отмена", style: "cancel", onPress: () => resolve(false) },
           { text: "Сохранить", onPress: () => resolve(true) },
@@ -161,6 +193,7 @@ export default function SettingsScreen() {
     }
     // Показываем пользователю нормализованные значения.
     setGroupId(cleanGroupId);
+    setPeerId(cleanPeerId);
 
     setBusy(true);
     try {
@@ -168,19 +201,17 @@ export default function SettingsScreen() {
       // иначе «проверка» ничего не проверяет (S-06).
       const group = await fetchGroupInfo(cleanToken, cleanGroupId);
 
-      let resolvedPeer = cleanPeerId;
-      if (resolvedPeer) {
-        // Ручной или изменившийся peer_id подтверждаем у пользователя.
-        if (resolvedPeer !== loadedPeerId) {
-          const confirmed = await confirmPeer(cleanToken, resolvedPeer);
-          if (!confirmed) return;
-        }
-      } else {
-        const detected = await detectPeerId(cleanToken);
-        resolvedPeer = String(detected);
-        setPeerId(resolvedPeer);
+      // Новый или изменившийся peer_id обязательно подтверждаем по имени из VK.
+      if (cleanPeerId !== loadedPeerId) {
+        const confirmed = await confirmPeer(
+          cleanToken,
+          cleanPeerId,
+          cleanGroupId,
+        );
+        if (!confirmed) return;
       }
 
+      const resolvedPeer = cleanPeerId;
       const chatChanged =
         cleanGroupId !== loadedGroupId || resolvedPeer !== loadedPeerId;
       await saveSettings({
@@ -282,6 +313,14 @@ export default function SettingsScreen() {
     }
   };
 
+  if (loading) {
+    return (
+      <View style={[styles.root, styles.loadingBox]}>
+        <ActivityIndicator size="large" color="#4ea1ff" />
+      </View>
+    );
+  }
+
   return (
     <ScrollView style={styles.root} contentContainerStyle={styles.content}>
       <Text style={styles.section}>Быстрый импорт из config.json</Text>
@@ -334,22 +373,26 @@ export default function SettingsScreen() {
       />
 
       <Text style={styles.label}>
-        peer_id диалога (определится сам, если пусто)
+        ID пользователя ВК (peer_id, обязателен — только цифры)
       </Text>
       <TextInput
         style={styles.input}
         value={peerId}
         onChangeText={setPeerId}
         keyboardType="numeric"
-        placeholder="Автоопределение"
+        placeholder="Например: 123456789"
         placeholderTextColor="#6b7688"
       />
+      <Text style={styles.hint}>
+        Укажи цифровой ID своей страницы ВК и напиши любое сообщение в ЛС группы.
+      </Text>
 
       <Pressable
-        style={[styles.btnPrimary, busy && { opacity: 0.6 }]}
+        style={[styles.btnPrimary, styles.btnRow, busy && { opacity: 0.6 }]}
         onPress={handleSaveAndTest}
         disabled={busy}
       >
+        {busy ? <ActivityIndicator size="small" color="#fff" /> : null}
         <Text style={styles.btnText}>
           {busy ? "Проверяю..." : "Сохранить и проверить VK"}
         </Text>
@@ -367,6 +410,7 @@ const styles = StyleSheet.create({
   content: { padding: 16, gap: 10, paddingBottom: 40 },
   section: { color: "#4ea1ff", fontSize: 15, fontWeight: "700", marginTop: 12 },
   label: { color: "#c2cbd6", fontSize: 13 },
+  hint: { color: "#7e8a9a", fontSize: 12, marginTop: -4 },
   input: {
     backgroundColor: "#171c26",
     color: "#f0f4f8",
@@ -384,6 +428,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     marginTop: 8,
   },
+  loadingBox: { justifyContent: "center", alignItems: "center" },
+  btnRow: { flexDirection: "row", justifyContent: "center", gap: 8 },
   btnSecondary: {
     backgroundColor: "#1e2633",
     padding: 12,
