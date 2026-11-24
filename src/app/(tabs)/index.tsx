@@ -73,6 +73,10 @@ import {
 } from "../../lib/videoThumbnail";
 import { setViewerSession } from "../../lib/viewerStore";
 import { FloodControlError, formatBytes } from "../../lib/vk";
+import {
+  getFolderStatsFast,
+  type FolderStatsResult,
+} from "../../lib/folderStats";
 
 const ROOT_PATH = "/storage/emulated/0";
 /** Идентификатор пакета для системного диалога «Все файлы» (B-21). */
@@ -177,11 +181,10 @@ function readFileStatSync(
  * Статистика папки: количество файлов, суммарный размер и сколько файлов уже
  * есть в облаке.
  */
-interface DirStats {
-  filesCount: number;
-  totalBytes: number;
-  inCloudCount: number;
-}
+/** Элемент объединённого списка FlashList: папка или медиа-файл. */
+type DeviceListRow =
+  | { kind: "dir"; dir: DirEntry }
+  | { kind: "media"; item: MediaEntry; mediaIndex: number };
 
 const MAX_DIR_DEPTH = 32;
 
@@ -517,7 +520,7 @@ export default function DeviceTabScreen() {
   // Защита от обновлений состояния после размонтирования экрана (B-27).
   const mountedRef = useRef(true);
   // Реф FlashList для мгновенной прокрутки в начало по кнопке «Наверх».
-  const listRef = useRef<FlashListRef<MediaEntry>>(null);
+  const listRef = useRef<FlashListRef<DeviceListRow>>(null);
   const [showScrollTop, setShowScrollTop] = useState(false);
 
   const [currentPath, setCurrentPath] = useState(ROOT_PATH);
@@ -580,7 +583,9 @@ export default function DeviceTabScreen() {
   const [hasAccess, setHasAccess] = useState(true);
   const [loadingFolder, setLoadingFolder] = useState(false);
   const [error, setError] = useState("");
-  const [dirStats, setDirStats] = useState<Map<string, DirStats>>(new Map());
+  const [dirStats, setDirStats] = useState<Map<string, FolderStatsResult>>(
+    new Map(),
+  );
 
   const [uploading, setUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
@@ -596,7 +601,15 @@ export default function DeviceTabScreen() {
   const currentPathRef = useRef(currentPath);
   const uploadingRef = useRef(false);
   // Статистика папок (размер/количество/в облаке), ключ — путь папки.
-  const dirStatsCacheRef = useRef<Map<string, DirStats>>(new Map());
+  const dirStatsCacheRef = useRef<Map<string, FolderStatsResult>>(new Map());
+  // LIFO-очередь видимых папок, которым нужен подсчёт статистики.
+  const pendingDirsRef = useRef<DirEntry[]>([]);
+  // Пути папок, которые сейчас видны на экране (для проверки актуальности очереди).
+  const visibleDirPathsRef = useRef<Set<string>>(new Set());
+  // Признак того, что воркер подсчёта статистики сейчас занят.
+  const dirStatsWorkerRunningRef = useRef(false);
+  // Время последнего запуска подсчёта (для задержки ~200 мс).
+  const dirStatsLastScanRef = useRef(0);
   // Счётчики выделения для синхронизации selectMode между файлами и папками
   // без лишних рендеров.
   const selectedCountRef = useRef(selected.size);
@@ -1066,6 +1079,19 @@ export default function DeviceTabScreen() {
     };
   }, [sortedMedia, cloudMatch, cloudFilter]);
 
+  // Объединённый список для FlashList: папки в начале, затем медиа-файлы.
+  // Папки виртуализируются —_renderятся только когда попадают в зону видимости.
+  const listData = useMemo<DeviceListRow[]>(() => {
+    const rows: DeviceListRow[] = [];
+    for (const dir of dirs) {
+      rows.push({ kind: "dir", dir });
+    }
+    for (let i = 0; i < visibleMedia.length; i++) {
+      rows.push({ kind: "media", item: visibleMedia[i], mediaIndex: i });
+    }
+    return rows;
+  }, [dirs, visibleMedia]);
+
   const changeCloudFilter = useCallback((next: CloudFilter) => {
     setCloudFilter(next);
     setSelectMode(false);
@@ -1175,54 +1201,6 @@ export default function DeviceTabScreen() {
       cancelled = true;
     };
   }, [selectedDirs, dirs]);
-
-  // Подсчитываем статистику папок текущего экрана после их отображения.
-  useEffect(() => {
-    let cancelled = false;
-
-    const run = async () => {
-      const dirsToMeasure = dirs.filter(
-        (d) => !dirStatsCacheRef.current.has(d.path),
-      );
-      if (dirsToMeasure.length === 0) return;
-
-      await runPool(dirsToMeasure, 2, async (d) => {
-        if (cancelled) return;
-        const items = await collectDirFilesRecursive(d.uri, d.path, () => cancelled);
-        if (cancelled) return;
-
-        let inCloudCount = 0;
-        for (const item of items) {
-          if (isInCloud(cloudMatch, item)) inCloudCount++;
-        }
-
-        // Не пишем состояние, если пользователь ушёл из папки или экран размонтирован.
-        if (
-          !cancelled &&
-          mountedRef.current &&
-          currentPathRef.current === currentPath
-        ) {
-          const stat: DirStats = {
-            filesCount: items.length,
-            totalBytes: items.reduce((acc, m) => acc + m.size, 0),
-            inCloudCount,
-          };
-          dirStatsCacheRef.current.set(d.path, stat);
-          setDirStats((prev) => {
-            const next = new Map(prev);
-            next.set(d.path, stat);
-            return next;
-          });
-        }
-      });
-    };
-
-    void run();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [dirs, cloudMatch, currentPath]);
 
   const selectNext10 = useCallback(() => {
     if (uploading || uploadingRef.current) return;
@@ -1561,69 +1539,232 @@ export default function DeviceTabScreen() {
 
   // Стабильные пропсы FlashList v2: мемоизация extraData/строк/заголовка (P-11).
   const listExtraData = useMemo(
-    () => ({ selectMode, selected, cloudMatch, uploadingUris, uploading }),
-    [selectMode, selected, cloudMatch, uploadingUris, uploading],
+    () => ({ selectMode, selected, cloudMatch, uploadingUris, uploading, dirStats }),
+    [selectMode, selected, cloudMatch, uploadingUris, uploading, dirStats],
   );
 
-  const listHeader = useMemo(
-    () =>
-      dirs.length > 0 ? (
-        <View style={styles.dirsWrap}>
-          {dirs.map((d) => {
-            const isDirSelected = selectedDirs.has(d.path);
-            const stat = dirStats.get(d.path);
-            const allInCloud = Boolean(
-              stat && stat.filesCount > 0 && stat.inCloudCount === stat.filesCount,
-            );
-            return (
-              <Pressable
-                key={d.path}
-                style={[styles.dirRow, isDirSelected && styles.dirRowSelected]}
-                onPress={() => {
-                  if (uploading || uploadingRef.current) return;
-                  if (selectMode) toggleDir(d.path);
-                  else navigateTo(d.path);
-                }}
-                onLongPress={() => {
-                  if (uploading || uploadingRef.current) return;
-                  setSelectMode(true);
-                  toggleDir(d.path);
-                }}
-              >
-                <Ionicons name="folder" size={22} color="#e8b84b" />
-                <View style={styles.dirTextWrap}>
-                  <Text style={styles.dirName} numberOfLines={1}>
-                    {d.name}
-                  </Text>
-                  <Text style={styles.dirMeta} numberOfLines={1}>
-                    {stat
-                      ? stat.filesCount === 0
-                        ? "Пустая папка"
-                        : `${formatFilesCount(stat.filesCount)} · ${formatBytes(
-                            stat.totalBytes,
-                          )}`
-                      : "Подсчёт..."}
-                  </Text>
-                </View>
-                {allInCloud ? (
-                  <Ionicons name="cloud-done" size={16} color="#4cd97b" />
+  const renderDirRow = useCallback(
+    (dir: DirEntry) => {
+      const isDirSelected = selectedDirs.has(dir.path);
+      const stat = dirStats.get(dir.path);
+      const isSystemAndroid =
+        dir.path === `${ROOT_PATH}/Android`;
+
+      if (isSystemAndroid) {
+        return (
+          <Pressable
+            key={dir.path}
+            style={[styles.dirRow, isDirSelected && styles.dirRowSelected]}
+            onPress={() => {
+              if (uploading || uploadingRef.current) return;
+              if (selectMode) toggleDir(dir.path);
+              else navigateTo(dir.path);
+            }}
+            onLongPress={() => {
+              if (uploading || uploadingRef.current) return;
+              setSelectMode(true);
+              toggleDir(dir.path);
+            }}
+          >
+            <Ionicons name="folder" size={22} color="#e8b84b" />
+            <View style={styles.dirTextWrap}>
+              <Text style={styles.dirName} numberOfLines={1}>
+                {dir.name}
+              </Text>
+              <Text style={styles.dirMeta} numberOfLines={1}>
+                Системная папка
+              </Text>
+            </View>
+            {selectMode ? (
+              <View style={[styles.dirCheckMark, isDirSelected && styles.checkMarkActive]}>
+                {isDirSelected ? (
+                  <Ionicons name="checkmark" size={14} color="#fff" />
                 ) : null}
-                {selectMode ? (
-                  <View style={[styles.dirCheckMark, isDirSelected && styles.checkMarkActive]}>
-                    {isDirSelected ? (
-                      <Ionicons name="checkmark" size={14} color="#fff" />
-                    ) : null}
-                  </View>
-                ) : (
-                  <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
-                )}
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null,
-    [dirs, navigateTo, selectMode, selectedDirs, dirStats, toggleDir, uploading],
+              </View>
+            ) : (
+              <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
+            )}
+          </Pressable>
+        );
+      }
+
+      if (!stat) {
+        return (
+          <Pressable
+            key={dir.path}
+            style={[styles.dirRow, isDirSelected && styles.dirRowSelected]}
+            onPress={() => {
+              if (uploading || uploadingRef.current) return;
+              if (selectMode) toggleDir(dir.path);
+              else navigateTo(dir.path);
+            }}
+            onLongPress={() => {
+              if (uploading || uploadingRef.current) return;
+              setSelectMode(true);
+              toggleDir(dir.path);
+            }}
+          >
+            <Ionicons name="folder" size={22} color="#e8b84b" />
+            <View style={styles.dirTextWrap}>
+              <Text style={styles.dirName} numberOfLines={1}>
+                {dir.name}
+              </Text>
+              <Text style={styles.dirMeta} numberOfLines={1}>…</Text>
+            </View>
+            {selectMode ? (
+              <View style={[styles.dirCheckMark, isDirSelected && styles.checkMarkActive]}>
+                {isDirSelected ? (
+                  <Ionicons name="checkmark" size={14} color="#fff" />
+                ) : null}
+              </View>
+            ) : (
+              <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
+            )}
+          </Pressable>
+        );
+      }
+
+      return (
+        <Pressable
+          key={dir.path}
+          style={[styles.dirRow, isDirSelected && styles.dirRowSelected]}
+          onPress={() => {
+            if (uploading || uploadingRef.current) return;
+            if (selectMode) toggleDir(dir.path);
+            else navigateTo(dir.path);
+          }}
+          onLongPress={() => {
+            if (uploading || uploadingRef.current) return;
+            setSelectMode(true);
+            toggleDir(dir.path);
+          }}
+        >
+          <Ionicons name="folder" size={22} color="#e8b84b" />
+          <View style={styles.dirTextWrap}>
+            <Text style={styles.dirName} numberOfLines={1}>
+              {dir.name}
+            </Text>
+            <Text style={styles.dirMeta} numberOfLines={1}>
+              {stat.filesCount === 0
+                ? "Пустая папка"
+                : `${stat.partial ? "> " : ""}${formatFilesCount(
+                    stat.filesCount,
+                  )} · ${stat.partial ? "> " : ""}${formatBytes(
+                    stat.totalBytes,
+                  )}`}
+            </Text>
+          </View>
+          {selectMode ? (
+            <View style={[styles.dirCheckMark, isDirSelected && styles.checkMarkActive]}>
+              {isDirSelected ? (
+                <Ionicons name="checkmark" size={14} color="#fff" />
+              ) : null}
+            </View>
+          ) : (
+            <Ionicons name="chevron-forward" size={16} color="#5e6b7d" />
+          )}
+        </Pressable>
+      );
+    },
+    [selectedDirs, dirStats, selectMode, toggleDir, navigateTo, uploading, uploadingRef],
   );
+
+  // ---------- LIFO-очередь подсчёта статистики только видимых папок ----------
+
+  /** Последовательный воркер LIFO-очереди (concurrency = 1). */
+  const drainDirStatsQueue = useCallback(async (): Promise<void> => {
+    if (dirStatsWorkerRunningRef.current) return;
+    dirStatsWorkerRunningRef.current = true;
+
+    try {
+      while (pendingDirsRef.current.length > 0) {
+        const dir = pendingDirsRef.current.pop();
+        if (!dir) continue;
+
+        if (currentPathRef.current !== currentPath) continue;
+        if (!visibleDirPathsRef.current.has(dir.path)) continue;
+        if (dirStatsCacheRef.current.has(dir.path)) continue;
+
+        const now = Date.now();
+        const elapsed = now - dirStatsLastScanRef.current;
+        if (elapsed < 200) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 200 - elapsed),
+          );
+        }
+
+        try {
+          const stats = await getFolderStatsFast(dir.uri, {
+            maxFiles: 10_000,
+            maxTimeMs: 700,
+          });
+          dirStatsLastScanRef.current = Date.now();
+
+          if (currentPathRef.current !== currentPath) continue;
+          if (!visibleDirPathsRef.current.has(dir.path)) continue;
+
+          dirStatsCacheRef.current.set(dir.path, stats);
+          setDirStats((prev) => {
+            const next = new Map(prev);
+            next.set(dir.path, stats);
+            return next;
+          });
+        } catch {
+          // Ошибка подсчёта одной папки не ломает очередь.
+        }
+      }
+    } finally {
+      dirStatsWorkerRunningRef.current = false;
+    }
+  }, [currentPath, setDirStats]);
+
+  /** Ставит видимые папки в очередь на подсчёт статистики. */
+  const onViewableItemsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: { item: DeviceListRow }[] }) => {
+      const visibleDirs: DirEntry[] = [];
+      const visiblePaths = new Set<string>();
+
+      for (const { item } of viewableItems) {
+        if (item.kind === "dir") {
+          visibleDirs.push(item.dir);
+          visiblePaths.add(item.dir.path);
+        }
+      }
+      visibleDirPathsRef.current = visiblePaths;
+
+      for (const dir of visibleDirs) {
+        if (dir.path === `${ROOT_PATH}/Android`) continue;
+        if (dirStatsCacheRef.current.has(dir.path)) continue;
+        if (pendingDirsRef.current.some((d) => d.path === dir.path)) continue;
+        pendingDirsRef.current.push(dir);
+      }
+
+      void drainDirStatsQueue();
+    },
+    [drainDirStatsQueue],
+  );
+
+  /** Засеивает очередь первыми видимыми папками после появления dirs. */
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    if (dirs.length > 0 && currentPath !== ROOT_PATH) {
+      timer = setTimeout(() => {
+        for (let i = 0; i < Math.min(8, dirs.length); i++) {
+          const dir = dirs[i];
+          if (dir.path === `${ROOT_PATH}/Android`) continue;
+          if (dirStatsCacheRef.current.has(dir.path)) continue;
+          if (pendingDirsRef.current.some((d) => d.path === dir.path)) continue;
+          pendingDirsRef.current.push(dir);
+        }
+        void drainDirStatsQueue();
+      }, 200);
+    }
+
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  }, [dirs, currentPath, drainDirStatsQueue]);
 
   const renderMediaItem = useCallback(
     ({ item, index }: { item: MediaEntry; index: number }) => {
@@ -1838,7 +1979,7 @@ export default function DeviceTabScreen() {
       <View style={styles.listWrap}>
         <FlashList
           ref={listRef}
-          data={visibleMedia}
+          data={listData}
           numColumns={3}
           contentContainerStyle={
             !uploading &&
@@ -1847,14 +1988,26 @@ export default function DeviceTabScreen() {
               ? styles.listContentSelecting
               : styles.listContent
           }
-          keyExtractor={(item) => item.uri}
+          keyExtractor={(row) =>
+            row.kind === "dir" ? `dir:${row.dir.path}` : `file:${row.item.uri}`
+          }
           extraData={listExtraData}
-          ListHeaderComponent={listHeader}
-          renderItem={renderMediaItem}
+          getItemType={(row) => row.kind}
+          overrideItemLayout={(_layout, row: DeviceListRow) => {
+            _layout.span = row.kind === "dir" ? 3 : 1;
+          }}
+          renderItem={({ item }) => {
+            if (item.kind === "dir") {
+              return renderDirRow(item.dir);
+            }
+            return renderMediaItem({ item: item.item, index: item.mediaIndex });
+          }}
           onScroll={handleListScroll}
           scrollEventThrottle={100}
+          viewabilityConfig={{ itemVisiblePercentThreshold: 10 }}
+          onViewableItemsChanged={onViewableItemsChanged}
           ListEmptyComponent={
-            !loadingFolder && dirs.length === 0 ? (
+            !loadingFolder && listData.length === 0 ? (
               <Text style={styles.empty}>
                 {sortedMedia.length > 0
                   ? "Нет файлов для выбранного фильтра."

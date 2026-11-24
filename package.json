@@ -57,7 +57,8 @@
     "web": "expo start --web",
     "lint": "expo lint",
     "ptd": "ptd src src.txt",
-    "ex": "adb reverse tcp:8081 tcp:8081 && expo start --localhost"
+    "ex": "adb reverse tcp:8081 tcp:8081 && expo start --localhost",
+    "prebuild:android": "node -e \"const fs=require('fs'),{execSync}=require('child_process'); const q=(c,cwd)=>{try{execSync(c,{cwd,stdio:'ignore'})}catch{}}; q('adb kill-server'); q('taskkill /F /IM adb.exe'); if(fs.existsSync('android')) q('gradlew.bat --stop','android');\" && npx expo prebuild --platform android"
   },
   "private": true
 }

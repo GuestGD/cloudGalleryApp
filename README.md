@@ -18,7 +18,7 @@ The project targets **Android** (a pre-generated `android/` folder is included) 
 
 ### 1. Prerequisites
 
-- **Node.js** (LTS) — the repo uses **bun** if `bun.lock` is present; otherwise npm works.
+- **Node.js** (LTS) — the repo uses **npm** as its package manager.
 - **JDK 17** (Android requires it for the Gradle build).
 - **Android SDK** with `ANDROID_HOME` / `ANDROID_SDK_ROOT` set.
 - An **Android device** with **USB debugging** enabled, connected via USB, and visible to `adb devices`.
@@ -26,8 +26,7 @@ The project targets **Android** (a pre-generated `android/` folder is included) 
 ### 2. Install dependencies
 
 ```bash
-bun install
-# or: npm install
+npm install
 ```
 
 ### 3. Run in dev mode on Android via USB
@@ -35,7 +34,7 @@ bun install
 The project already contains a generated `android/` folder, so you can run a development build directly on the device:
 
 ```bash
-bun run android
+npm run android
 # same as: npx expo run:android
 # or:      expo run:android
 ```
@@ -128,11 +127,11 @@ plugins/                    # withStorageAccess (sets requestLegacyExternalStora
 
 | Script             | Purpose                                                          |
 | ------------------ | ---------------------------------------------------------------- |
-| `bun start`        | Start Expo dev server                                            |
-| `bun run android`  | Build & run debug app on Android USB device (`expo run:android`) |
-| `bun run web`      | Start Expo web                                                   |
-| `bun run lint`     | Run Expo linter                                                  |
-| `bun run ptd`      | `ptd-cli src src.txt` (dependency tree dump)                     |
+| `npm start`        | Start Expo dev server                                            |
+| `npm run android`  | Build & run debug app on Android USB device (`expo run:android`) |
+| `npm run web`      | Start Expo web                                                   |
+| `npm run lint`     | Run Expo linter                                                  |
+| `npm run ptd`      | `ptd-cli src src.txt` (dependency tree dump)                     |
 | `npx tsc --noEmit` | TypeScript typecheck                                             |
 
 ## Troubleshooting
@@ -141,4 +140,4 @@ plugins/                    # withStorageAccess (sets requestLegacyExternalStora
 - **`expo run:android` fails on first Gradle sync**: make sure `JAVA_HOME` points to JDK 17 and `ANDROID_HOME` is set. You may need to run `cd android && ./gradlew --stop` then retry.
 - **Downloads don't appear**: files are saved to `/storage/emulated/0/Pictures/vkCloud` and the MediaLibrary `vkCloud` album. Some phone OEM gallery apps need a rescan to show new files.
 - **Sync shows 0 items**: check `VK_TOKEN`/`GROUP_ID` in Settings, make sure the community has messages, and that `peer_id` points to a dialog with document attachments.
-- **Type check before committing**: `npx tsc --noEmit` and `bun run lint`.
+- **Type check before committing**: `npx tsc --noEmit` and `npm run lint`.
