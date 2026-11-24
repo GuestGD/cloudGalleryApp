@@ -75,6 +75,8 @@ import { setViewerSession } from "../../lib/viewerStore";
 import { FloodControlError, formatBytes } from "../../lib/vk";
 import {
   getFolderStatsFast,
+  listDirectoryFast,
+  listFilesRecursiveFast,
   type FolderStatsResult,
 } from "../../lib/folderStats";
 
@@ -214,6 +216,32 @@ async function collectDirFilesRecursive(
   rootDirPath: string,
   shouldStop?: () => boolean,
 ): Promise<MediaEntry[]> {
+  // --- Быстрый нативный путь: 1 вызов моста вместо рекурсивного JS-обхода ---
+  const nativeFiles = await listFilesRecursiveFast(rootDirPath, MAX_DIR_DEPTH);
+  if (shouldStop?.()) return [];
+  if (nativeFiles !== null) {
+    const result: MediaEntry[] = [];
+    for (let i = 0; i < nativeFiles.length; i++) {
+      if (shouldStop?.()) return [];
+      const f = nativeFiles[i];
+      const ext = getExt(f.name);
+      result.push({
+        name: f.name,
+        path: f.path,
+        uri: f.uri,
+        ext,
+        size: Math.max(0, Number(f.size) || 0),
+        mtimeSec: Math.max(0, Math.floor(Number(f.mtimeSec) || 0)),
+        isVideo: VIDEO_EXTS.has(ext),
+        isPhoto: PHOTO_EXTS.has(ext),
+      });
+      // Периодически отдаём управление UI-потоку только при очень больших массивах.
+      if (i % 500 === 0) await yieldToUi();
+    }
+    return result;
+  }
+
+  // ---------- Fallback: старый JS-обход (если нативного модуля нет) ----------
   const result: MediaEntry[] = [];
   const visited = new Set<string>();
   const stack: { uri: string; path: string; depth: number }[] = [
@@ -691,6 +719,53 @@ export default function DeviceTabScreen() {
         scanIdRef.current !== myScanId ||
         currentPathRef.current !== targetPath;
 
+      // --- Быстрый нативный путь: 1 вызов моста вместо list() + new File + stat на каждый файл ---
+      const nativeRes = await listDirectoryFast(targetPath);
+      if (isStale()) return;
+      if (nativeRes !== null) {
+        if (!nativeRes.exists) {
+          setDirs([]);
+          setMedia([]);
+          if (!background) {
+            setError(`Папка не найдена: ${targetPath}`);
+            setLoadingFolder(false);
+          }
+          return;
+        }
+        const basePath = targetPath.replace(/\/+$/, "");
+        const nextDirs: DirEntry[] = nativeRes.dirs
+          .map((d) => ({
+            name: d.name,
+            path: `${basePath}/${d.name}`,
+            uri: d.uri,
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        setDirs(nextDirs);
+        setHasAccess(true);
+
+        const nextMedia: MediaEntry[] = nativeRes.files.map((f) => {
+          const ext = getExt(f.name);
+          return {
+            name: f.name,
+            path: `${basePath}/${f.name}`,
+            uri: f.uri,
+            ext,
+            size: Math.max(0, Number(f.size) || 0),
+            mtimeSec: Math.max(0, Math.floor(Number(f.mtimeSec) || 0)),
+            isVideo: VIDEO_EXTS.has(ext),
+            isPhoto: PHOTO_EXTS.has(ext),
+          };
+        });
+        setMedia(nextMedia);
+        folderCacheSet(scanCacheRef.current, targetPath, {
+          dirs: nextDirs,
+          media: nextMedia,
+        });
+        if (!background) setLoadingFolder(false);
+        return;
+      }
+
+      // ---------- Fallback: старый JS-путь (если нативного модуля нет) ----------
       const dir = new Directory(toFileUri(targetPath));
       if (!dir.exists) {
         if (isStale()) return;

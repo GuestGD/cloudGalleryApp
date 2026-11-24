@@ -8,12 +8,34 @@ export interface FolderStatsResult {
   mtimeMs: number;
 }
 
+export interface NativeDirListItem {
+  name: string;
+  path: string;
+  uri: string;
+}
+
+export interface NativeFileListItem {
+  name: string;
+  path: string;
+  uri: string;
+  size: number;
+  mtimeSec: number;
+}
+
+export interface NativeDirectoryFastResult {
+  exists: boolean;
+  dirs: NativeDirListItem[];
+  files: NativeFileListItem[];
+}
+
 interface NativeFolderStatsModule {
   getFolderStatsAsync(
     dirUri: string,
     maxFiles: number,
     maxTimeMs: number,
   ): Promise<FolderStatsResult>;
+  listDirectoryFastAsync?: (rawPath: string) => Promise<NativeDirectoryFastResult>;
+  listFilesRecursiveAsync?: (rawPath: string, maxDepth: number) => Promise<NativeFileListItem[]>;
 }
 
 const nativeFolderStats =
@@ -116,4 +138,33 @@ export async function getFolderStatsFast(
     partial,
     mtimeMs,
   };
+}
+
+/**
+ * Быстрый нативный список содержимого папки за 1 вызов моста.
+ * Возвращает null, если нативный модуль или метод отсутствует (старая сборка).
+ */
+export async function listDirectoryFast(
+  dirPath: string,
+): Promise<NativeDirectoryFastResult | null> {
+  const native = nativeFolderStats;
+  if (native?.listDirectoryFastAsync) {
+    return native.listDirectoryFastAsync(dirPath);
+  }
+  return null;
+}
+
+/**
+ * Быстрый нативный рекурсивный сбор файлов за 1 вызов моста.
+ * Возвращает null, если нативный модуль или метод отсутствует (старая сборка).
+ */
+export async function listFilesRecursiveFast(
+  dirPath: string,
+  maxDepth = 32,
+): Promise<NativeFileListItem[] | null> {
+  const native = nativeFolderStats;
+  if (native?.listFilesRecursiveAsync) {
+    return native.listFilesRecursiveAsync(dirPath, maxDepth);
+  }
+  return null;
 }
