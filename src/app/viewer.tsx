@@ -37,6 +37,7 @@ import {
   updateCloudDocUrls,
 } from "../lib/db";
 import {
+  cancelDocDownload,
   deleteCloudDocsFromDevice,
   deleteDownloaded,
   deleteLocalMediaFiles,
@@ -45,6 +46,9 @@ import {
   ensureDownloadPermission,
   getDocDeviceStatus,
   isDocDownloading,
+  isDocDownloadPaused,
+  pauseDocDownload,
+  resumeDocDownload,
   subscribeDocDownload,
   DownloadCancelledError,
   VK_CLOUD_DIR,
@@ -653,6 +657,7 @@ function ZoomableImage({
 
   const handleProgress = useCallback(
     (e: any) => {
+      if (!mountedRef.current) return;
       // expo-image v58: loaded и total приходят прямо в событии, а не в
       // e.nativeEvent — иначе получаем спам предупреждений и 0/0.
       const loadedBytes = Number(e?.loaded ?? 0);
@@ -915,6 +920,7 @@ export default function ViewerScreen() {
   const [activeIndex, setActiveIndex] = useState(session.initialIndex);
   const [isZoomed, setIsZoomed] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [downloadPaused, setDownloadPaused] = useState(false);
   const [deletingLocal, setDeletingLocal] = useState(false);
   const [deletingChat, setDeletingChat] = useState(false);
   // Файл из реестра активных выгрузок — выгружается прямо сейчас (в т. ч.
@@ -1026,6 +1032,7 @@ export default function ViewerScreen() {
         if (!cancelled) {
           setDeviceStatus({ onDevice: false, inVkCloud: false, localUri: null });
           setDownloading(false);
+          setDownloadPaused(false);
           setDownloadPct(0);
         }
         return;
@@ -1035,6 +1042,7 @@ export default function ViewerScreen() {
           setResolvedIfChanged(current.url);
           setDeviceStatus({ onDevice: false, inVkCloud: false, localUri: null });
           setDownloading(false);
+          setDownloadPaused(false);
           setDownloadPct(0);
         }
         return;
@@ -1045,12 +1053,15 @@ export default function ViewerScreen() {
         localUri: null,
       };
       let downloading = false;
+      let paused = false;
       try {
         status = await getDocDeviceStatus(current.docKey);
         downloading = isDocDownloading(current.docKey);
+        paused = downloading && isDocDownloadPaused(current.docKey);
       } catch {
         status = { onDevice: false, inVkCloud: false, localUri: null };
         downloading = false;
+        paused = false;
       }
       // Локальная копия (file://) приоритетнее временной ссылки VK, которая
       // может протухнуть или выдавать редирект/ошибку в expo-image.
@@ -1060,6 +1071,7 @@ export default function ViewerScreen() {
         setResolvedIfChanged(target);
         setDeviceStatus(status);
         setDownloading(downloading);
+        setDownloadPaused(paused);
         if (!status.onDevice && !downloading) setDownloadPct(0);
       }
     };
@@ -1082,20 +1094,23 @@ export default function ViewerScreen() {
     // например, на другом экране или до размонтирования этого экрана).
     let unsubscribe: (() => void) | undefined;
     if (current?.docKey) {
+      const docKey = current.docKey;
       unsubscribe = subscribeDocDownload(
-        current.docKey,
+        docKey,
         (frac) => {
           if (!cancelled) {
             setDownloading(true);
+            setDownloadPaused(isDocDownloadPaused(docKey));
             setDownloadPct(Math.round(frac * 100));
           }
         },
         (ok) => {
           if (!cancelled) {
             setDownloading(false);
+            setDownloadPaused(false);
             setDownloadPct(ok ? 100 : 0);
-            if (ok && current.docKey) {
-              void getDocDeviceStatus(current.docKey).then((status) => {
+            if (ok) {
+              void getDocDeviceStatus(docKey).then((status) => {
                 if (cancelled) return;
                 setDeviceStatus(status);
                 if (status.localUri) {
@@ -1293,16 +1308,25 @@ export default function ViewerScreen() {
 
   const handleDownload = async () => {
     if (!current) return;
-    // Модульный реестр уже дедуплицирует загрузки по docKey, но дублирующий
-    // тап не должен сбрасывать UI-прогресс фоновой загрузки.
-    if (
-      deviceStatus.onDevice ||
-      (current.docKey && isDocDownloading(current.docKey))
-    ) {
+    // Модульный реестр уже дедуплицирует загрузки по docKey. Если загрузка
+    // уже идёт, эта же кнопка работает как «Пауза» / «Продолжить».
+    if (current.docKey && isDocDownloading(current.docKey)) {
+      if (isDocDownloadPaused(current.docKey)) {
+        if (resumeDocDownload(current.docKey) && mountedRef.current) {
+          setDownloadPaused(false);
+        }
+      } else {
+        const paused = await pauseDocDownload(current.docKey);
+        if (paused && mountedRef.current) {
+          setDownloadPaused(true);
+        }
+      }
       return;
     }
+    if (deviceStatus.onDevice) return;
     if (!mountedRef.current) return;
     setDownloading(true);
+    setDownloadPaused(false);
     setDownloadPct(0);
     try {
       // Медиа требует доступа к галерее; для документов (PDF/ZIP) достаточно
@@ -1363,8 +1387,19 @@ export default function ViewerScreen() {
     } finally {
       if (!mountedRef.current) return;
       setDownloading(false);
+      setDownloadPaused(false);
       setDownloadPct(0);
     }
+  };
+
+  /** Полная отмена загрузки (в отличие от паузы удаляет недокачанный файл). */
+  const handleCancelDownload = async () => {
+    if (!current?.docKey) return;
+    await cancelDocDownload(current.docKey);
+    if (!mountedRef.current) return;
+    setDownloadPaused(false);
+    setDownloading(false);
+    setDownloadPct(0);
   };
 
   const handleDeleteFromDevice = async () => {
@@ -1987,7 +2022,38 @@ export default function ViewerScreen() {
           )
         ) : (
           <View style={styles.actions}>
-            {deviceStatus.onDevice ? (
+            {downloading ? (
+              <>
+                <Pressable
+                  style={[
+                    styles.btn,
+                    styles.btnGrow,
+                    downloadPaused && styles.btnPaused,
+                  ]}
+                  onPress={handleDownload}
+                >
+                  <View style={styles.btnContent}>
+                    <Ionicons
+                      name={downloadPaused ? "play" : "pause"}
+                      size={16}
+                      color="#fff"
+                    />
+                    <Text style={styles.btnTxt}>
+                      {downloadPaused
+                        ? `Продолжить${downloadPct > 0 ? ` · ${downloadPct}%` : ""}`
+                        : `Пауза${downloadPct > 0 ? ` · ${downloadPct}%` : ""}`}
+                    </Text>
+                  </View>
+                </Pressable>
+                <Pressable
+                  style={styles.btnDeleteLocal}
+                  onPress={handleCancelDownload}
+                >
+                  <Ionicons name="close" size={16} color="#fff" />
+                  <Text style={styles.btnTxt}>Отмена</Text>
+                </Pressable>
+              </>
+            ) : deviceStatus.onDevice ? (
               <Pressable
                 style={[
                   styles.btnDeleteLocal,
@@ -2007,21 +2073,8 @@ export default function ViewerScreen() {
                 )}
               </Pressable>
             ) : (
-              <Pressable
-                style={[styles.btn, downloading && { opacity: 0.7 }]}
-                onPress={handleDownload}
-                disabled={downloading}
-              >
-                {downloading ? (
-                  <View style={styles.btnContent}>
-                    <ActivityIndicator size="small" color="#fff" />
-                    <Text style={styles.btnTxt}>
-                      {downloadPct > 0 ? `${downloadPct}%` : "Скачиваю..."}
-                    </Text>
-                  </View>
-                ) : (
-                  <Text style={styles.btnTxt}>Скачать в Pictures/vkCloud</Text>
-                )}
+              <Pressable style={styles.btn} onPress={handleDownload}>
+                <Text style={styles.btnTxt}>Скачать в Pictures/vkCloud</Text>
               </Pressable>
             )}
           </View>
@@ -2356,6 +2409,7 @@ const styles = StyleSheet.create({
     minHeight: 44,
   },
   btnGrow: { flex: 1 },
+  btnPaused: { backgroundColor: "#2f8f5b" },
   btnDisabled: { opacity: 0.6 },
   btnContent: {
     flexDirection: "row",

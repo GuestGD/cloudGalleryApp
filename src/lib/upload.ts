@@ -331,7 +331,7 @@ export async function uploadLocalMediaItem(
     return cancelledResult();
   }
 
-  const pkey = `${chatKey}|${item.uri}|${size}|${mtimeSec}`;
+  const pkey = `${chatKey}|${key || item.uri}|${size}|${mtimeSec}`;
   const pending = await getPendingChat(pkey);
   let attach = pending?.attach ?? "";
   let savedDoc: any = null;

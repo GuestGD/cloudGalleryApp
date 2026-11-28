@@ -1,143 +1,113 @@
 # CloudGalleryApp
 
-**CloudGalleryApp** is an Expo / React Native mobile gallery client for **VK (VKontakte) cloud**. It lets you browse photos and videos stored both on your Android device and in VK messages/documents, download cloud files to your phone, upload local files to VK, and manage them — all from a single app.
+Мобильное приложение для Android (React Native / Expo), которое превращает ваше закрытое сообщество ВКонтакте в личное безлимитное облачное хранилище для фото, видео и любых других файлов с телефона.
 
-The project targets **Android** (a pre-generated `android/` folder is included) and is built with **Expo SDK**, **React Native**, **React**, **TypeScript**, and **Expo Router** with typed routes. |
+Работает в паре с десктопным клиентом **[CloudGalleryPc](https://github.com/GuestGD/CloudGalleryPc)** — файлы, выгруженные с телефона, автоматически попадают на ваш ПК.
 
-### Technical highlights
+- **Просмотр устройства и облака в одном месте** — вкладки _«Устройство»_ и _«Облако»_ с быстрым переключением, фильтрами, сортировкой и полноэкранным просмотрщиком (зум, видеоплеер, «Открыть как», «Отправить»).
+- **Умные теги** — при выгрузке файл автоматически размечается тегами (`#фото`, `#видео`, `#y2025`, `#d2025_12`, `#dir_camera`, `#heavy` и т.д.) для мгновенного поиска и сортировки по папкам на ПК.
+- **Безопасное хранение ключа** — `VK_TOKEN` хранится в аппаратном хранилище системы (`expo-secure-store`), а резервное копирование базы через ADB отключено (`allowBackup: false`).
+- **Надёжная докачка и пауза** — большие файлы качаются с поддержкой паузы/возобновления (`HTTP Range`) в `Pictures/vkCloud`.
 
-- **Local DB:** `expo-sqlite` (`vkcloud.db`) — caches cloud docs, settings, and pending-chat rows.
-- **Files:** `expo-file-system`, `expo-media-library` (album `vkCloud`, legacy FS for resumable downloads).
-- **Media:** `expo-image` (thumbnails), `expo-video` (playback), `expo-intent-launcher` (storage permission intent).
-- **UI:** `react-native-reanimated` + `react-native-gesture-handler` (zoom/pan), `@shopify/flash-list` (long lists), `react-native-safe-area-context`, `expo-status-bar`, `expo-glass-effect`, `expo-symbols`, `expo-system-ui`.
-- **Navigation:** `expo-router` (stack + tabs), routes in `src/app/`.
-- **Concurrency:** bounded worker pool (`runPool`) and a mutex (`createMutex`) for parallel downloads/album creation without duplicates.
-- **VK API:** raw `fetch` to `api.vk.com/method/` (v 5.131), flood-control error handling, doc URL/preview extraction, tag parsing (`#tag`).
+---
 
-## Quick start
+## Быстрый старт (для пользователей Android)
 
-### 1. Prerequisites
+### 1. Подготовьте частное сообщество ВКонтакте
 
-- **Node.js** (LTS) — the repo uses **npm** as its package manager.
-- **JDK 17** (Android requires it for the Gradle build).
-- **Android SDK** with `ANDROID_HOME` / `ANDROID_SDK_ROOT` set.
-- An **Android device** with **USB debugging** enabled, connected via USB, and visible to `adb devices`.
+> Если вы уже настроили сообщество для **CloudGalleryPc**, просто используйте те же самые `VK_TOKEN`, `GROUP_ID` и `peer_id`.
 
-### 2. Install dependencies
+1. Откройте ВКонтакте → **Сообщества → Создать сообщество** (подойдёт _«Группа по интересам»_ или _«Тематическое сообщество»_).
+2. В **Управление → Настройки** установите тип группы **Частная** (или **Закрытая**), чтобы ваши файлы не были доступны посторонним.
+3. В **Управление → Сообщения** включите **Сообщения сообщества**.
+
+### 2. Создайте API-ключ (`VK_TOKEN`)
+
+1. Откройте **Управление → Работа с API → Ключи доступа → Создать ключ**.
+2. Отметьте права доступа:
+   - **Сообщения сообщества** (отправка и чтение истории с файлами);
+   - **Документы** (загрузка файлов в документы группы);
+   - **Управление сообществом** (проверка названия и статуса группы).
+3. Скопируйте созданный ключ. **Никому его не передавайте.**
+
+### 3. Узнайте `GROUP_ID` и `peer_id`
+
+- **`GROUP_ID`** — цифровой ID сообщества (из адреса `vk.com/club123456789` → `123456789` или в **Управление → Настройки**).
+- **`peer_id`** — цифровой ID вашего личного профиля ВК (только цифры, без `id`). Если у вас короткий ник (`vk.com/username`), цифровой ID можно посмотреть в разделе **VK ID → Личные данные** или в URL любой вашей фотографии (`photo123456789_...` → `123456789`).
+
+> Перед первой синхронизацией напишите любое сообщение (хоть `.`) с вашей личной страницы в диалог с созданным сообществом.
+
+### 4. Установите и настройте приложение
+
+1. Скачайте APK из раздела **Releases** (или соберите из исходников) и установите на Android.
+2. Откройте вкладку **«Настройки»**:
+   - Нажмите **«Выдать доступ к памяти телефона»** и разрешите _«Доступ ко всем файлам»_ (на Android 11+ без этого папки на устройстве будут пустыми).
+   - Введите `VK_TOKEN`, `GROUP_ID` и `peer_id` (или вставьте JSON целиком в поле быстрого импорта).
+   - Нажмите **«Сохранить и проверить VK»** — приложение проверит доступ к сообществу и попросит подтвердить имя получателя.
+3. Готово:
+   - На вкладке **«Устройство»** выбирайте файлы или целые папки и нажимайте **«В облако»**.
+   - На вкладке **«Облако»** нажмите кнопку обновления в правом верхнем углу, чтобы загрузить индекс файлов из диалога.
+
+---
+
+## Для разработчиков
+
+Приложение построено на **Expo (SDK 58) + React Native + React 19 + TypeScript + Expo Router**. Используется CNG (Continuous Native Generation): папка `android/` находится в `.gitignore` и генерируется из `app.json`, `plugins/` и локальных нативных модулей `modules/`.
+
+### Структура проекта
+
+```text
+src/
+├── app/                     # Экраны Expo Router
+│   ├── _layout.tsx          # Корневой стек + инициализация SQLite
+│   ├── viewer.tsx           # Полноэкранный просмотр (зум, видео, меню действий)
+│   └── (tabs)/
+│       ├── index.tsx        # «Устройство» — файловый менеджер + выгрузка в ВК
+│       ├── cloud.tsx        # «Облако» — индекс ВК + теги + скачивание
+│       └── settings.tsx     # «Настройки» — ключи, импорт, разрешения
+├── components/              # UI-компоненты (SortMenuModal, TagsModal, ScrollToTopButton)
+└── lib/                     # Бизнес-логика: db.ts, vk.ts, upload.ts, downloads.ts, videoThumbnail.ts
+modules/                     # Локальные нативные модули Expo (Kotlin)
+├── folder-stats/            # Быстрый подсчёт размеров и рекурсивный обход папок на java.io.File
+├── open-with/               # Системный диалог «Открыть с помощью» (Intent.createChooser)
+└── video-thumb/             # Извлечение и LRU-кэширование превью локальных видео
+plugins/                     # Expo config plugins (storage access, debug suffix, gradle.properties)
+```
+
+### Требования для сборки
+
+- **Node.js** (LTS) и npm
+- **JDK 17**
+- **Android SDK** (`ANDROID_HOME`) и устройство с отладкой по USB (`adb devices`)
+
+Из-за локальных нативных модулей (`modules/`) и `expo-sqlite` / `expo-video` приложение не работает в Expo Go — требуется dev-сборка (`expo run:android`).
+
+### Сборка и запуск на Android
 
 ```bash
+# 1. Установка зависимостей
 npm install
-```
 
-### 3. Run in dev mode on Android via USB
+# 2. Генерация нативного Android-проекта (из app.json + plugins/ + modules/)
+npm run prebuild:android
 
-The project already contains a generated `android/` folder, so you can run a development build directly on the device:
-
-```bash
+# 3. Сборка и запуск debug-версии на подключённом телефоне
 npm run android
-# same as: npx expo run:android
-# or:      expo run:android
 ```
 
-What happens:
-
-1. Metro bundler starts.
-2. Gradle builds a **debug** APK.
-3. The app is installed and launched on the connected USB device.
-
-If the device isn't detected, run `adb devices` and make sure USB debugging is authorized on the phone. On first run you may also need to allow the computer for ADB.
-
-> Because the app uses native modules (sqlite, media-library, file-system, video, image…), **Expo Go is not enough** — a real dev build via `expo run:android` (or an EAS development build) is required.
-
-### 4. First-run setup
-
-1. Open the app → ** Settings **.
-2. Fill in:
-   - **VK_TOKEN** — a VK community/service access token.
-   - **GROUP_ID** — digits only.
-   - **peer_id** — leave empty for auto-detection (uses `messages.getConversations`).
-   - **Downloaded files folder** — default `/storage/emulated/0/Pictures/vkUploaded`.
-3. Tap **Storage permission** to grant storage permissions (Android 10+ opens the system "All files access" screen).
-4. Tap **Save and check VK** to save settings and verify the VK connection.
-
-### 5. Build a release APK (installable file)
-
-Since `android/` is present, you can build locally with Gradle:
+Сборка релизного APK локально:
 
 ```bash
 cd android
 ./gradlew assembleRelease
+# Итоговый APK: android/app/build/outputs/apk/release/app-release.apk
 ```
 
-The APK will be at:
+(По умолчанию release-сборка подписывается встроенным debug-ключом из шаблона Expo. Для публикации в магазины настройте собственный keystore в `signingConfigs.release`.)
 
-```
-android/app/build/outputs/apk/release/app-release.apk
-```
-
-Install it on the phone:
+### Проверка кода
 
 ```bash
-adb install -r android/app/build/outputs/apk/release/app-release.apk
+npx tsc --noEmit
+npx expo lint
 ```
-
-**Notes:**
-
-- The project is configured to sign **release** builds with the included `debug` keystore (`android/app/build.gradle`), so `assembleRelease` produces an installable APK out of the box. For Play Store publishing, generate your own keystore and configure `signingConfigs.release`.
-- `minifyEnabled` / R8 shrinking is on for release (`android.enableMinifyInReleaseBuilds=true` in `gradle.properties`).
-- Supported architectures: `armeabi-v7a, arm64-v8a, x86, x86_64`. To build one arch only:
-  ```bash
-  ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
-  ```
-
-### Cloud / OTA build (EAS)
-
-If you prefer not to build locally, use [EAS](https://docs.expo.dev/eas/index.md):
-
-```bash
-npx eas-cli build --platform android --profile development   # dev client
-npx eas-cli build --platform android --profile release       # release APK/AAB
-```
-
-No local Android Studio needed; the `.apk` (or `.aab`) can be downloaded from the EAS dashboard and installed via `adb install`.
-
-## Project structure
-
-```
-src/app/                    # Expo Router routes (screens)
-├── _layout.tsx             # Root stack + dev loading
-├── viewer.tsx              # Full-screen media viewer (zoom, video, delete)
-└── (tabs)/                 # Bottom tabs
-    ├── _layout.tsx         # Tab navigator (Device / Cloud / Settings)
-    ├── index.tsx           # "Устройство" — local files + VK upload
-    ├── cloud.tsx           # "Облако" — VK cloud sync + download
-    └── settings.tsx        # "Настройки" — VK token, permissions, JSON import
-src/lib/
-├── db.ts                   # expo-sqlite: settings, cloud_docs, pending_chat
-├── vk.ts                   # VK API client (docs, history, sync, delete, tags)
-├── downloads.ts            # Resumable downloads → Pictures/vkCloud + MediaLibrary album
-├── viewerStore.ts          # In-memory viewer session (items + initial index)
-└── concurrency.ts          # runPool (bounded parallelism) + mutex
-android/                    # Pre-generated native Android project (Gradle)
-assets/                     # Icons, splash images
-plugins/                    # withStorageAccess (sets requestLegacyExternalStorage)
-```
-
-## Available scripts
-
-| Script             | Purpose                                                          |
-| ------------------ | ---------------------------------------------------------------- |
-| `npm start`        | Start Expo dev server                                            |
-| `npm run android`  | Build & run debug app on Android USB device (`expo run:android`) |
-| `npm run web`      | Start Expo web                                                   |
-| `npm run lint`     | Run Expo linter                                                  |
-| `npm run ptd`      | `ptd-cli src src.txt` (dependency tree dump)                     |
-| `npx tsc --noEmit` | TypeScript typecheck                                             |
-
-## Troubleshooting
-
-- **Device not showing in `adb devices`**: enable "USB debugging" in Developer options on the phone, unlock the screen, and authorize the computer when prompted.
-- **`expo run:android` fails on first Gradle sync**: make sure `JAVA_HOME` points to JDK 17 and `ANDROID_HOME` is set. You may need to run `cd android && ./gradlew --stop` then retry.
-- **Downloads don't appear**: files are saved to `/storage/emulated/0/Pictures/vkCloud` and the MediaLibrary `vkCloud` album. Some phone OEM gallery apps need a rescan to show new files.
-- **Sync shows 0 items**: check `VK_TOKEN`/`GROUP_ID` in Settings, make sure the community has messages, and that `peer_id` points to a dialog with document attachments.
-- **Type check before committing**: `npx tsc --noEmit` and `npm run lint`.

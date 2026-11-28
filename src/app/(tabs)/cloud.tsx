@@ -64,6 +64,9 @@ import {
   ensureDownloadPermission,
   getActiveDownloadsMap,
   getDeviceCloudCopies,
+  getPausedDownloadKeys,
+  pauseDocDownload,
+  resumeDocDownload,
   subscribeActiveDownloads,
   DownloadCancelledError,
 } from "../../lib/downloads";
@@ -136,7 +139,9 @@ const CloudTile = React.memo(function CloudTile({
   onLongPress,
   onPreviewError,
   downloadFrac,
+  isDownloadPaused,
   onCancelDownload,
+  onTogglePauseDownload,
 }: {
   item: CloudDoc;
   itemSize: number;
@@ -149,8 +154,12 @@ const CloudTile = React.memo(function CloudTile({
   onPreviewError?: (item: CloudDoc) => void;
   /** Доля скачивания 0..1, если файл качается прямо сейчас. */
   downloadFrac?: number;
+  /** Скачивание приостановлено (кнопка «Продолжить»). */
+  isDownloadPaused?: boolean;
   /** Отмена скачивания этого документа (кнопка ✕ на оверлее прогресса). */
   onCancelDownload?: () => void;
+  /** Пауза / продолжение скачивания этого документа. */
+  onTogglePauseDownload?: () => void;
 }) {
   const ext = (item.ext || extFromName(item.title)).toLowerCase();
   const isPhoto = PHOTO_EXTS.has(ext);
@@ -273,6 +282,22 @@ const CloudTile = React.memo(function CloudTile({
           // Оверлей поверх картинки/заглушки, как индикатор выгрузки на
           // вкладке «Устройство», но без блокировки открытия плитки.
           <View style={styles.tileDownloadOverlay}>
+            {onTogglePauseDownload ? (
+              <Pressable
+                style={styles.tilePauseBtn}
+                hitSlop={8}
+                onPress={(e) => {
+                  e.stopPropagation();
+                  onTogglePauseDownload();
+                }}
+              >
+                <Ionicons
+                  name={isDownloadPaused ? "play" : "pause"}
+                  size={14}
+                  color="#fff"
+                />
+              </Pressable>
+            ) : null}
             {onCancelDownload ? (
               <Pressable
                 style={styles.tileCancelBtn}
@@ -287,7 +312,11 @@ const CloudTile = React.memo(function CloudTile({
             ) : null}
             <ActivityIndicator size="small" color="#fff" />
             <View style={styles.tileDownloadRow}>
-              <Ionicons name="arrow-down" size={13} color="#fff" />
+              <Ionicons
+                name={isDownloadPaused ? "pause" : "arrow-down"}
+                size={13}
+                color="#fff"
+              />
               <Text style={styles.tileDownloadPct}>
                 {Math.round(downloadFrac * 100)}%
               </Text>
@@ -315,6 +344,8 @@ export default function CloudScreen() {
   const [downloadingDocs, setDownloadingDocs] = useState<Map<string, number>>(
     new Map(),
   );
+  // Приостановленные скачивания (кнопка «Продолжить» на плитке).
+  const [pausedDocs, setPausedDocs] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [sortField, setSortField] = useState<SortField>("date");
@@ -410,6 +441,7 @@ export default function CloudScreen() {
     const unsub = subscribeActiveDownloads(
       () => {
         setDownloadingDocs(getActiveDownloadsMap());
+        setPausedDocs(getPausedDownloadKeys());
       },
       async (info) => {
         if (!mountedRef.current || busyBatch || !info.ok) return;
@@ -1240,8 +1272,17 @@ export default function CloudScreen() {
       busyBatch,
       downloadedUris,
       downloadingDocs,
+      pausedDocs,
     }),
-    [selectMode, selectedKeys, downloadedKeys, busyBatch, downloadedUris, downloadingDocs],
+    [
+      selectMode,
+      selectedKeys,
+      downloadedKeys,
+      busyBatch,
+      downloadedUris,
+      downloadingDocs,
+      pausedDocs,
+    ],
   );
 
   const renderCloudItem = useCallback(
@@ -1260,8 +1301,16 @@ export default function CloudScreen() {
           isOnDevice={isOnDevice}
           localUri={localUri}
           downloadFrac={downloadFrac}
+          isDownloadPaused={pausedDocs.has(item.doc_key)}
           onCancelDownload={() => {
             void cancelDocDownload(item.doc_key);
+          }}
+          onTogglePauseDownload={() => {
+            if (pausedDocs.has(item.doc_key)) {
+              resumeDocDownload(item.doc_key);
+            } else {
+              void pauseDocDownload(item.doc_key);
+            }
           }}
           onPress={() => {
             // Пока идёт пакетная операция, выделение заблокировано (B-11).
@@ -1285,6 +1334,7 @@ export default function CloudScreen() {
       downloadedUris,
       itemSize,
       openViewer,
+      pausedDocs,
       selectMode,
       selectedKeys,
       schedulePreviewRefresh,
@@ -1751,6 +1801,18 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: 4,
     left: 4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: "rgba(0, 0, 0, 0.7)",
+    justifyContent: "center",
+    alignItems: "center",
+    zIndex: 20,
+  },
+  tilePauseBtn: {
+    position: "absolute",
+    top: 4,
+    right: 4,
     width: 22,
     height: 22,
     borderRadius: 11,

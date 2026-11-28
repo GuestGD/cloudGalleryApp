@@ -60,6 +60,18 @@ class VideoThumbModule : Module() {
     return clean.ifEmpty { "thumb_${System.currentTimeMillis()}" }
   }
 
+  private fun resolveFilePath(sourceUri: String): String {
+    val withoutScheme = sourceUri.removePrefix("file://")
+    val regex = Regex("(?:%[0-9a-fA-F]{2})+")
+    return regex.replace(withoutScheme) { match ->
+      try {
+        Uri.decode(match.value)
+      } catch (_: Throwable) {
+        match.value
+      }
+    }
+  }
+
   private fun extractAndCacheThumbnail(
     sourceUri: String,
     cacheKey: String,
@@ -84,7 +96,7 @@ class VideoThumbModule : Module() {
           retriever.setDataSource(ctx, Uri.parse(sourceUri))
         }
         sourceUri.startsWith("file://") -> {
-          val path = Uri.parse(sourceUri).path ?: sourceUri.removePrefix("file://")
+          val path = resolveFilePath(sourceUri)
           FileInputStream(path).use { fis ->
             retriever.setDataSource(fis.fd)
           }

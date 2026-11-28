@@ -544,7 +544,7 @@ export async function uploadFileToDocs(
         idleTimer = setTimeout(() => {
           idleTimer = null;
           failUpload?.(
-            new Error("Таймаут загрузки файла в VK Docs: нет прогресса 60 секунд"),
+            new Error("Таймаут загрузки файла в VK Docs: нет прогресса 120 секунд"),
           );
         }, UPLOAD_IDLE_TIMEOUT_MS);
       };

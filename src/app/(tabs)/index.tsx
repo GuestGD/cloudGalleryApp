@@ -1012,6 +1012,8 @@ export default function DeviceTabScreen() {
       return;
     }
     currentPathRef.current = path;
+    pendingDirsRef.current = [];
+    visibleDirPathsRef.current = new Set();
     clearSelection();
     setShowScrollTop(false);
     setDirs([]);
@@ -1169,9 +1171,8 @@ export default function DeviceTabScreen() {
 
   const changeCloudFilter = useCallback((next: CloudFilter) => {
     setCloudFilter(next);
-    setSelectMode(false);
-    setSelected(new Set());
-  }, []);
+    clearSelection();
+  }, [clearSelection]);
 
   // Производные списки считаются один раз на изменение выделения (P-14).
   // В выделение попадают и файлы из выделенных папок (без дублей по ключу URI).
@@ -1614,8 +1615,8 @@ export default function DeviceTabScreen() {
 
   // Стабильные пропсы FlashList v2: мемоизация extraData/строк/заголовка (P-11).
   const listExtraData = useMemo(
-    () => ({ selectMode, selected, cloudMatch, uploadingUris, uploading, dirStats }),
-    [selectMode, selected, cloudMatch, uploadingUris, uploading, dirStats],
+    () => ({ selectMode, selected, selectedDirs, cloudMatch, uploadingUris, uploading, dirStats }),
+    [selectMode, selected, selectedDirs, cloudMatch, uploadingUris, uploading, dirStats],
   );
 
   const renderDirRow = useCallback(
@@ -1756,7 +1757,8 @@ export default function DeviceTabScreen() {
         const dir = pendingDirsRef.current.pop();
         if (!dir) continue;
 
-        if (currentPathRef.current !== currentPath) continue;
+        const activePath = currentPathRef.current.replace(/\/+$/, "");
+        if (parentFolderPathFromUri(dir.path) !== activePath) continue;
         if (!visibleDirPathsRef.current.has(dir.path)) continue;
         if (dirStatsCacheRef.current.has(dir.path)) continue;
 
@@ -1768,6 +1770,10 @@ export default function DeviceTabScreen() {
           );
         }
 
+        const activeAfterWait = currentPathRef.current.replace(/\/+$/, "");
+        if (parentFolderPathFromUri(dir.path) !== activeAfterWait) continue;
+        if (!visibleDirPathsRef.current.has(dir.path)) continue;
+
         try {
           const stats = await getFolderStatsFast(dir.uri, {
             maxFiles: 10_000,
@@ -1775,7 +1781,8 @@ export default function DeviceTabScreen() {
           });
           dirStatsLastScanRef.current = Date.now();
 
-          if (currentPathRef.current !== currentPath) continue;
+          const activeAfterScan = currentPathRef.current.replace(/\/+$/, "");
+          if (parentFolderPathFromUri(dir.path) !== activeAfterScan) continue;
           if (!visibleDirPathsRef.current.has(dir.path)) continue;
 
           dirStatsCacheRef.current.set(dir.path, stats);
@@ -1791,7 +1798,7 @@ export default function DeviceTabScreen() {
     } finally {
       dirStatsWorkerRunningRef.current = false;
     }
-  }, [currentPath, setDirStats]);
+  }, []);
 
   /** Ставит видимые папки в очередь на подсчёт статистики. */
   const onViewableItemsChanged = useCallback(

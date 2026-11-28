@@ -1,4 +1,11 @@
-import { Directory, File, Paths } from "expo-file-system";
+import {
+  Directory,
+  DownloadTask,
+  File,
+  Paths,
+  type DownloadPauseState,
+  type DownloadProgress,
+} from "expo-file-system";
 import * as LegacyFS from "expo-file-system/legacy";
 import * as MediaLibrary from "expo-media-library/legacy";
 import { PermissionsAndroid, Platform } from "react-native";
@@ -62,6 +69,9 @@ interface DownloadEntry {
   fraction: number;
   listeners: Set<(frac: number) => void>;
   cancelFn?: (() => Promise<void>) | null;
+  pauseFn?: (() => Promise<void>) | null;
+  resumeFn?: (() => void) | null;
+  paused: boolean;
   cancelled?: boolean;
 }
 const activeDownloads = new Map<string, DownloadEntry>();
@@ -86,6 +96,60 @@ export function getActiveDownloadsMap(): Map<string, number> {
   return out;
 }
 
+/** Набор doc_key, скачивание которых приостановлено пользователем. */
+export function getPausedDownloadKeys(): Set<string> {
+  const out = new Set<string>();
+  for (const [docKey, entry] of activeDownloads) {
+    if (entry.paused) out.add(docKey);
+  }
+  return out;
+}
+
+/** Приостановлено ли скачивание документа (кнопка «Пауза»). */
+export function isDocDownloadPaused(docKey: string): boolean {
+  return Boolean(docKey && activeDownloads.get(docKey)?.paused);
+}
+
+/**
+ * Приостанавливает активное скачивание. Файл и полученные байты остаются на
+ * месте, поэтому «Продолжить» докачивает только остаток (HTTP Range).
+ * Возвращает true, если пауза действительно была запрошена.
+ */
+export async function pauseDocDownload(docKey: string): Promise<boolean> {
+  const entry = activeDownloads.get(docKey);
+  if (!entry || entry.paused || entry.cancelled || !entry.pauseFn) return false;
+  try {
+    await entry.pauseFn();
+  } catch (error) {
+    if (__DEV__) {
+      console.warn("pauseDocDownload failed:", error);
+    }
+    return false;
+  }
+  // Загрузка могла успеть завершиться, пока запрашивали паузу.
+  if (activeDownloads.get(docKey) !== entry || entry.cancelled) return false;
+  entry.paused = true;
+  for (const cb of entry.listeners) cb(entry.fraction);
+  downloadProgressListeners.forEach((cb) => cb());
+  return true;
+}
+
+/**
+ * Продолжает приостановленное скачивание с сохранённой позиции.
+ * Возвращает true, если загрузка была возобновлена.
+ */
+export function resumeDocDownload(docKey: string): boolean {
+  const entry = activeDownloads.get(docKey);
+  if (!entry || !entry.paused || entry.cancelled || !entry.resumeFn) {
+    return false;
+  }
+  entry.paused = false;
+  entry.resumeFn();
+  for (const cb of entry.listeners) cb(entry.fraction);
+  downloadProgressListeners.forEach((cb) => cb());
+  return true;
+}
+
 /**
  * Подписывает на обновления карты активных скачиваний и на их завершение.
  * Возвращает функцию отписки.
@@ -108,6 +172,7 @@ export async function cancelDocDownload(docKey: string): Promise<void> {
   const entry = activeDownloads.get(docKey);
   if (!entry) return;
   entry.cancelled = true;
+  entry.paused = false;
   if (entry.cancelFn) {
     await entry.cancelFn();
   }
@@ -180,6 +245,10 @@ export interface DownloadDocOptions {
   docKey?: string;
   onProgress?: (fraction: number) => void;
   registerCancel?: (cancelFn: (() => Promise<void>) | null) => void;
+  /** Регистрирует функцию паузы (null — когда загрузка завершилась). */
+  registerPause?: (pauseFn: (() => Promise<void>) | null) => void;
+  /** Регистрирует функцию продолжения с сохранённой позиции. */
+  registerResume?: (resumeFn: (() => void) | null) => void;
   shouldCancel?: () => boolean;
   /** Освежить протухшую ссылку (B-06). Возвращает новый url или null. */
   refreshUrl?: () => Promise<string | null>;
@@ -946,7 +1015,14 @@ async function runDownloadDocToVkCloud(
   ext?: string,
   options: DownloadDocOptions = {},
 ): Promise<"downloaded" | "already"> {
-  const { docKey, onProgress, registerCancel, refreshUrl } = options;
+  const {
+    docKey,
+    onProgress,
+    registerCancel,
+    registerPause,
+    registerResume,
+    refreshUrl,
+  } = options;
 
   // Старые записи в SQLite могли сохранить http:// — на Android это
   // блокируется, поэтому нормализуем перед скачиванием (B-15).
@@ -990,18 +1066,23 @@ async function runDownloadDocToVkCloud(
   tmpDir.create({ intermediates: true, idempotent: true });
   const tmpFile = new File(tmpDir, fileName);
 
-  const runDownload = async (
-    link: string,
-  ): Promise<LegacyFS.FileSystemDownloadResult> => {
-    try {
-      if (tmpFile.exists) tmpFile.delete();
-    } catch {}
+  const runDownload = async (initialLink: string): Promise<File> => {
+    let link = initialLink;
+    let task: DownloadTask | null = null;
+    let resumeState: DownloadPauseState | null = null;
+    let paused = false;
+    let cancelled = false;
+    let finished = false;
+    let timeoutError: Error | null = null;
+    let wakeFromPause: (() => void) | null = null;
+    // «Продолжить» нажали раньше, чем цикл успел сохранить resumeData.
+    let resumeRequested = false;
+    // Свежую ссылку запрашиваем не больше одного раза за попытку загрузки.
+    let refreshedLink = false;
 
     // Watchdog (S-07): 60 с без прогресса и без завершения — загрузка
     // считается зависшей, отменяется и отклоняется с понятной ошибкой.
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
-    let failDownload: ((err: Error) => void) | null = null;
-    let finished = false;
 
     const stopWatchdog = () => {
       if (idleTimer) {
@@ -1010,106 +1091,186 @@ async function runDownloadDocToVkCloud(
       }
     };
     const armWatchdog = () => {
-      // Поздний прогресс после завершения/отмены не должен оживлять таймер.
-      if (finished) return;
+      // Поздний прогресс после завершения/отмены/паузы не должен оживлять таймер.
+      if (finished || paused) return;
       stopWatchdog();
       idleTimer = setTimeout(() => {
         idleTimer = null;
-        failDownload?.(
-          new Error("Таймаут скачивания файла: нет прогресса 60 секунд"),
+        timeoutError = new Error(
+          "Таймаут скачивания файла: нет прогресса 120 секунд",
         );
+        try {
+          task?.cancel();
+        } catch {}
+        // Если цикл ждёт «Продолжить», разбудить его, чтобы он увидел ошибку.
+        wakeFromPause?.();
+        wakeFromPause = null;
       }, DOWNLOAD_IDLE_TIMEOUT_MS);
     };
 
-    const resumable = LegacyFS.createDownloadResumable(
-      link,
-      tmpFile.uri,
-      {},
-      (p) => {
-        // Прогресс есть — продлеваем ожидание.
+    const releaseTask = () => {
+      const current = task;
+      task = null;
+      try {
+        current?.release();
+      } catch {}
+    };
+
+    /**
+     * Пауза: DownloadTask сохраняет уже записанные байты и resumeData.
+     * После `pauseAsync()` незавершённый `downloadAsync()` резолвится null,
+     * цикл ниже сохраняет `savable()` и ждёт «Продолжить».
+     */
+    const pause = async () => {
+      if (paused || !task || task.state !== "active") return;
+      paused = true;
+      stopWatchdog();
+      try {
+        await task.pauseAsync();
+      } catch (error) {
+        // Загрузка могла успеть завершиться/упасть — пауза уже не нужна.
+        paused = false;
         armWatchdog();
-        if (onProgress && p.totalBytesExpectedToWrite > 0) {
-          onProgress(
-            Math.min(1, p.totalBytesWritten / p.totalBytesExpectedToWrite),
-          );
+        if (__DEV__) {
+          console.warn("download pause failed:", error);
         }
-      },
-    );
+      }
+    };
+
+    const resume = () => {
+      if (!paused) return;
+      paused = false;
+      resumeRequested = true;
+      wakeFromPause?.();
+      wakeFromPause = null;
+      armWatchdog();
+    };
 
     // Отмена по кнопке «Стоп» гасит и таймер, и саму загрузку, поэтому
     // незавершённый промис отклоняется сразу (S-07).
     const cancel = async () => {
+      cancelled = true;
       finished = true;
       stopWatchdog();
-      failDownload?.(new DownloadCancelledError());
+      wakeFromPause?.();
+      wakeFromPause = null;
       try {
-        await resumable.cancelAsync();
+        task?.cancel();
       } catch {}
     };
     registerCancel?.(cancel);
+    registerPause?.(pause);
+    registerResume?.(resume);
 
-    const downloadOnce = () =>
-      new Promise<Awaited<ReturnType<typeof resumable.downloadAsync>>>(
-        (resolve, reject) => {
-          let done = false;
-          failDownload = (err: Error) => {
-            if (done) return;
-            done = true;
-            finished = true;
-            stopWatchdog();
-            resumable.cancelAsync().catch(() => {});
-            reject(err);
-          };
-          resumable.downloadAsync().then(
-            (res) => {
-              if (done) return;
-              done = true;
-              finished = true;
-              stopWatchdog();
-              resolve(res);
-            },
-            (err) => {
-              if (done) return;
-              done = true;
-              finished = true;
-              stopWatchdog();
-              reject(err);
-            },
-          );
-        },
-      );
+    const onTaskProgress = (p: DownloadProgress) => {
+      if (finished) return;
+      armWatchdog();
+      if (onProgress && p.totalBytes > 0) {
+        onProgress(Math.min(1, p.bytesWritten / p.totalBytes));
+      }
+    };
 
-    armWatchdog();
-    let res: Awaited<ReturnType<typeof resumable.downloadAsync>>;
     try {
-      res = await downloadOnce();
+      while (!cancelled) {
+        if (timeoutError) throw timeoutError;
+
+        const stateToResume: DownloadPauseState | null = resumeState;
+        resumeState = null;
+
+        if (stateToResume?.resumeData) {
+          // Продолжаем с сохранённого смещения (HTTP Range). URL мог
+          // протухнуть — подставляем актуальный, байты те же.
+          task = DownloadTask.fromSavable(
+            { ...stateToResume, url: link },
+            { onProgress: onTaskProgress },
+          );
+        } else {
+          // Начинаем с нуля: недокачанный файл от прошлой попытки не нужен.
+          try {
+            if (tmpFile.exists) tmpFile.delete();
+          } catch {}
+          task = new DownloadTask(link, tmpFile, {
+            onProgress: onTaskProgress,
+          });
+        }
+
+        armWatchdog();
+        let file: File | null = null;
+        try {
+          file = stateToResume
+            ? await task.resumeAsync()
+            : await task.downloadAsync();
+        } catch (error) {
+          if (cancelled) throw new DownloadCancelledError();
+          if (timeoutError) throw timeoutError;
+          const status = extractHttpStatus(error);
+          // Ссылка документа протухла — освежаем и повторяем один раз (B-06).
+          if (
+            (status === 403 || status === 404) &&
+            refreshUrl &&
+            !refreshedLink
+          ) {
+            refreshedLink = true;
+            const freshUrl = await refreshUrl();
+            if (freshUrl && freshUrl !== link) {
+              link = freshUrl;
+              resumeState = stateToResume;
+              releaseTask();
+              continue;
+            }
+          }
+          throw error;
+        }
+
+        if (file) {
+          finished = true;
+          stopWatchdog();
+          releaseTask();
+          return file;
+        }
+
+        // null => загрузка приостановлена. Сохраняем позицию и ждём
+        // «Продолжить», не удаляя уже скачанный файл.
+        paused = true;
+        stopWatchdog();
+        try {
+          resumeState = task.savable();
+        } catch {
+          resumeState = null;
+        }
+        releaseTask();
+        if (!resumeState?.resumeData) {
+          // Пауза до первого байта: продолжать нечего, начнём заново.
+          resumeState = null;
+          try {
+            if (tmpFile.exists) tmpFile.delete();
+          } catch {}
+        }
+        if (resumeRequested) {
+          // «Продолжить» нажали до того, как цикл дошёл до ожидания.
+          resumeRequested = false;
+          paused = false;
+        } else {
+          await new Promise<void>((resolve) => {
+            wakeFromPause = resolve;
+          });
+          wakeFromPause = null;
+        }
+        if (cancelled) throw new DownloadCancelledError();
+        if (timeoutError) throw timeoutError;
+      }
+      throw new DownloadCancelledError();
     } finally {
       finished = true;
       stopWatchdog();
-      failDownload = null;
+      registerPause?.(null);
+      registerResume?.(null);
+      releaseTask();
     }
-
-    if (!res || (res.status && (res.status < 200 || res.status >= 300))) {
-      throw new HttpStatusError(Number(res?.status ?? 0));
-    }
-    return res;
   };
 
   try {
-    let res: LegacyFS.FileSystemDownloadResult;
-    try {
-      res = await runDownload(safeUrl);
-    } catch (err) {
-      const status = extractHttpStatus(err);
-      // Ссылка документа протухла — освежаем и повторяем один раз (B-06).
-      if ((status === 403 || status === 404) && refreshUrl) {
-        const freshUrl = await refreshUrl();
-        if (!freshUrl || freshUrl === safeUrl) throw err;
-        res = await runDownload(freshUrl);
-      } else {
-        throw err;
-      }
-    }
+    const downloaded = await runDownload(safeUrl);
 
     if (options.shouldCancel?.()) throw new DownloadCancelledError();
 
@@ -1119,7 +1280,7 @@ async function runDownloadDocToVkCloud(
       // могла успеть скачаться параллельным вызовом (B-02).
       if (docKey && (await isDocDownloaded(docKey))) return "already";
       saved = await albumMutex.runExclusive(() =>
-        saveMediaToAlbum(res.uri, fileName),
+        saveMediaToAlbum(downloaded.uri, fileName),
       );
     } else {
       // Не-медиа (архив, PDF и т. п.): MediaLibrary умеет только фото/видео,
@@ -1143,7 +1304,7 @@ async function runDownloadDocToVkCloud(
         if (destFile.exists) destFile.delete();
       } catch {}
       // copy() асинхронный: без await проверка ниже видит ещё не созданный файл.
-      await tmpFile.copy(destFile);
+      await downloaded.copy(destFile);
 
       let copiedExists = false;
       try {
@@ -1231,6 +1392,7 @@ export async function downloadDocToVkCloud(
     promise: null as unknown as Promise<"downloaded" | "already">,
     fraction: 0,
     listeners: new Set(onProgress ? [onProgress] : []),
+    paused: false,
     cancelled: false,
   };
 
@@ -1263,6 +1425,14 @@ export async function downloadDocToVkCloud(
         void fn();
       }
     },
+    registerPause: (fn) => {
+      entry.pauseFn = fn;
+      options.registerPause?.(fn);
+    },
+    registerResume: (fn) => {
+      entry.resumeFn = fn;
+      options.registerResume?.(fn);
+    },
   });
   entry.promise = entryPromise;
   if (docKey) {
@@ -1278,6 +1448,9 @@ export async function downloadDocToVkCloud(
   ).finally(() => {
     if (docKey) {
       entry.cancelFn = null;
+      entry.pauseFn = null;
+      entry.resumeFn = null;
+      entry.paused = false;
       activeDownloads.delete(docKey);
       downloadProgressListeners.forEach((cb) => cb());
       downloadFinishListeners.forEach((cb) =>

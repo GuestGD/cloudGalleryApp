@@ -10,23 +10,27 @@ import java.util.ArrayList
 import java.util.HashSet
 
 class FolderStatsModule : Module() {
-  private fun resolveLocalPath(rawPath: String): String {
-    return if (rawPath.startsWith("file://")) {
-      Uri.parse(rawPath).path ?: rawPath.removePrefix("file://")
-    } else {
-      rawPath
+  private fun decodePercentSequences(input: String): String {
+    val regex = Regex("(?:%[0-9a-fA-F]{2})+")
+    return regex.replace(input) { match ->
+      try {
+        Uri.decode(match.value)
+      } catch (_: Throwable) {
+        match.value
+      }
     }
+  }
+
+  private fun resolveLocalPath(rawPath: String): String {
+    if (!rawPath.startsWith("file://")) return rawPath
+    return decodePercentSequences(rawPath.removePrefix("file://"))
   }
 
   override fun definition() = ModuleDefinition {
     Name("FolderStats")
 
     AsyncFunction("getFolderStatsAsync") { rawPath: String, maxFiles: Int, maxTimeMs: Int ->
-      val cleanPath = if (rawPath.startsWith("file://")) {
-        Uri.parse(rawPath).path ?: rawPath.removePrefix("file://")
-      } else {
-        rawPath
-      }
+      val cleanPath = resolveLocalPath(rawPath)
 
       val root = File(cleanPath)
       if (!root.exists() || !root.isDirectory) {
