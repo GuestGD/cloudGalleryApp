@@ -194,7 +194,7 @@ class FolderStatsModule : Module() {
     AsyncFunction("hasAllFilesAccessAsync") { ->
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         // Android 11+: Environment.isExternalStorageManager()
-        return@AsyncFunction Environment.isExternalStorageManager
+        return@AsyncFunction Environment.isExternalStorageManager()
       }
       // Android 8–10: оба обычных разрешения должны быть выданы
       val ctx = appContext.reactContext ?: return@AsyncFunction false
