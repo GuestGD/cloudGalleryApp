@@ -292,7 +292,11 @@ export default function SettingsScreen() {
       }
 
       // Android 13+: просим только фото/видео, без лишнего READ_MEDIA_AUDIO.
-      await MediaLibrary.requestPermissionsAsync(false, ["photo", "video"]);
+      // Оборачиваем в отдельный try/catch, чтобы сбой или отказ в медиатеке
+      // не помешал открыть системный экран «Доступ ко всем файлам».
+      try {
+        await MediaLibrary.requestPermissionsAsync(false, ["photo", "video"]);
+      } catch {}
 
       try {
         await IntentLauncher.startActivityAsync(

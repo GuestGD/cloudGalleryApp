@@ -36,6 +36,13 @@ interface NativeFolderStatsModule {
   ): Promise<FolderStatsResult>;
   listDirectoryFastAsync?: (rawPath: string) => Promise<NativeDirectoryFastResult>;
   listFilesRecursiveAsync?: (rawPath: string, maxDepth: number) => Promise<NativeFileListItem[]>;
+  hasAllFilesAccessAsync?: () => Promise<boolean>;
+  canWriteToDirAsync?: (rawPath: string) => Promise<boolean>;
+  copyFileToDirAsync?: (
+    srcUri: string,
+    destDirPath: string,
+    fileName: string,
+  ) => Promise<string>;
 }
 
 const nativeFolderStats =
@@ -165,6 +172,46 @@ export async function listFilesRecursiveFast(
   const native = nativeFolderStats;
   if (native?.listFilesRecursiveAsync) {
     return native.listFilesRecursiveAsync(dirPath, maxDepth);
+  }
+  return null;
+}
+
+/**
+ * Нативная проверка «Доступ ко всем файлам» (MANAGE_EXTERNAL_STORAGE).
+ * Возвращает null, если нативный модуль отсутствует (старая сборка).
+ */
+export async function hasAllFilesAccessNative(): Promise<boolean | null> {
+  const native = nativeFolderStats;
+  if (native?.hasAllFilesAccessAsync) {
+    return native.hasAllFilesAccessAsync();
+  }
+  return null;
+}
+
+/**
+ * Нативная проверка возможности записи в каталог через java.io.File.
+ * Возвращает null, если нативный модуль отсутствует (старая сборка).
+ */
+export async function canWriteToDirNative(dirPath: string): Promise<boolean | null> {
+  const native = nativeFolderStats;
+  if (native?.canWriteToDirAsync) {
+    return native.canWriteToDirAsync(dirPath);
+  }
+  return null;
+}
+
+/**
+ * Нативное копирование файла в целевую папку через java.io.File.
+ * Возвращает null, если нативный модуль отсутствует (старая сборка).
+ */
+export async function copyFileToDirNative(
+  srcUri: string,
+  destDirPath: string,
+  fileName: string,
+): Promise<string | null> {
+  const native = nativeFolderStats;
+  if (native?.copyFileToDirAsync) {
+    return native.copyFileToDirAsync(srcUri, destDirPath, fileName);
   }
   return null;
 }

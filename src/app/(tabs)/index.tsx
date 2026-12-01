@@ -10,6 +10,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   BackHandler,
   Linking,
   NativeScrollEvent,
@@ -75,6 +76,7 @@ import { setViewerSession } from "../../lib/viewerStore";
 import { FloodControlError, formatBytes } from "../../lib/vk";
 import {
   getFolderStatsFast,
+  hasAllFilesAccessNative,
   listDirectoryFast,
   listFilesRecursiveFast,
   type FolderStatsResult,
@@ -143,10 +145,11 @@ async function hasAndroidStorageAccess(): Promise<boolean> {
     return read && write;
   }
 
-  // На Android 11+ единственный надёжный признак — реальная запись в
-  // Pictures/vkCloud: без MANAGE_EXTERNAL_STORAGE Directory.create() и
-  // File.create() падают с EACCES, а list() может молча вернуть пустой список.
-  // force: разрешение могли отозвать, пока приложение было свёрнуто.
+  // На Android 11+ первоисточник истины — Environment.isExternalStorageManager()
+  // через нативный модуль. Если нативного метода нет (старая сборка),
+  // fallback на проверку записи через expo-file-system.
+  const nativeAccess = await hasAllFilesAccessNative();
+  if (nativeAccess !== null) return nativeAccess;
   return canWriteToVkCloudDir(true);
 }
 
@@ -955,6 +958,18 @@ export default function DeviceTabScreen() {
     [scanFolder],
   );
 
+  // При возврате из системных настроек Android (или при разворачивании приложения)
+  // на уже открытой вкладке «Устройство» useFocusEffect может не сработать —
+  // пересканируем текущую папку, если доступа ещё нет.
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (nextAppState) => {
+      if (nextAppState === "active" && mountedRef.current && !hasAccess) {
+        void readFolder(currentPathRef.current, true);
+      }
+    });
+    return () => sub.remove();
+  }, [hasAccess, readFolder]);
+
   // Подписка на единый реестр выгрузок: плитки показывают индикатор и
   // блокируются, а по завершении фоновой одиночной выгрузки (из ViewerScreen)
   // пересканируем открытую папку, чтобы файл получил зелёное облачко.
@@ -1112,7 +1127,7 @@ export default function DeviceTabScreen() {
       }
 
       // Пользователь мог выдать доступ, пока activity была открыта.
-      await readFolder(currentPath, true);
+      await readFolder(currentPathRef.current, true);
     } catch (e: any) {
       setError(e?.message ?? String(e));
     }

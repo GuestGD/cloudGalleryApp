@@ -11,6 +11,11 @@ import * as MediaLibrary from "expo-media-library/legacy";
 import { PermissionsAndroid, Platform } from "react-native";
 import { createMutex, runPool } from "./concurrency";
 import {
+  canWriteToDirNative,
+  copyFileToDirNative,
+  listDirectoryFast,
+} from "./folderStats";
+import {
   extFromName,
   getSafeDownloadName,
   repairDownloadName,
@@ -365,6 +370,57 @@ function readEntrySizeSync(entry: File): number | null {
 
 export async function reconcileVkCloudDownloads(): Promise<void> {
   try {
+    // На Android 11+ первоисточник — нативный список через java.io.File,
+    // который не ломается на несуществующих папках (в отличие от
+    // expo-file-system Directory.list()).
+    const nativeListing = await listDirectoryFast(VK_CLOUD_PATH);
+    if (nativeListing !== null) {
+      if (!nativeListing.exists || !nativeListing.files.length) return;
+
+      const existingRows = await getCloudDownloads();
+      const trackedUris = new Set(
+        existingRows.map((r) => localUriKey(r.local_uri)).filter(Boolean),
+      );
+      const trackedDocKeys = new Set(existingRows.map((r) => r.doc_key));
+
+      const untracked = nativeListing.files.filter(
+        (f) => !trackedUris.has(localUriKey(f.uri)),
+      );
+      if (!untracked.length) return;
+
+      const [nameIndex, sizeIndex] = await Promise.all([
+        getCloudDocNameIndex(),
+        getCloudDocSizeIndex(),
+      ]);
+      if (!nameIndex.size && !sizeIndex.size) return;
+
+      for (const file of untracked) {
+        let size = Math.max(0, Number(file.size) || 0);
+        if (size <= 0) continue;
+
+        let match: { docKey: string; msgId: number } | undefined;
+        for (const candidate of vkCloudNameCandidates(file.name)) {
+          match = nameIndex.get(`${candidate}|${size}`);
+          if (match) break;
+        }
+        if (!match) {
+          match = sizeIndex.get(size) ?? undefined;
+        }
+        if (!match || trackedDocKeys.has(match.docKey)) continue;
+
+        trackedDocKeys.add(match.docKey);
+        await saveCloudDownload({
+          doc_key: match.docKey,
+          local_uri: normalizeLocalUri(file.uri),
+          asset_id: null,
+          file_name: file.name,
+          downloaded_at: Math.floor(Date.now() / 1000),
+        });
+      }
+      return;
+    }
+
+    // Fallback на старый путь через expo-file-system (если нативного модуля нет).
     const dir = new Directory(VK_CLOUD_DIR);
     if (!dir.exists) return;
 
@@ -788,6 +844,17 @@ export async function canWriteToVkCloudDir(force = false): Promise<boolean> {
   if (!force && vkCloudWritable) return true;
   if (Platform.OS !== "android") return false;
   if (!(await ensureLegacyStorageWrite())) return false;
+
+  // На Android 11+ первоисточник истины — нативная запись через java.io.File,
+  // которая не ломается на несуществующих папках/файлах (в отличие от
+  // expo-file-system Directory/File).
+  const nativeWritable = await canWriteToDirNative(VK_CLOUD_DIR);
+  if (nativeWritable !== null) {
+    vkCloudWritable = nativeWritable;
+    return nativeWritable;
+  }
+
+  // Fallback на старый путь через expo-file-system (если нативного модуля нет).
   try {
     const dir = new Directory(VK_CLOUD_DIR);
     if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
@@ -816,6 +883,16 @@ async function copyToVkCloud(
 ): Promise<string | null> {
   if (!(await canWriteToVkCloudDir())) return null;
   try {
+    // На Android 11+ первоисточник истины — нативное копирование через
+    // java.io.File, которое не ломается на несуществующих папках/файлах.
+    const nativeDest = await copyFileToDirNative(
+      srcUri,
+      VK_CLOUD_PATH,
+      fileName,
+    );
+    if (nativeDest !== null) return nativeDest;
+
+    // Fallback на старый путь через expo-file-system (если нативного модуля нет).
     const dir = new Directory(VK_CLOUD_DIR);
     dir.create({ intermediates: true, idempotent: true });
     const dest = new File(dir, fileName);
@@ -1037,23 +1114,31 @@ async function runDownloadDocToVkCloud(
     cleanExt || extFromName(fileName) || extFromName(title);
   const isMedia = PHOTO_EXTS.has(effectiveExt) || VIDEO_EXTS.has(effectiveExt);
 
-  const destDir = isMedia ? null : new Directory(VK_CLOUD_DIR);
-  if (destDir) {
-    // Не-медиа нельзя отдать MediaStore, поэтому запись идёт напрямую.
-    // На Android 11+ без MANAGE_EXTERNAL_STORAGE Directory.create() падает
-    // с EACCES — проверяем доступ до скачивания, чтобы показать понятную
-    // ошибку, а не сырое исключение файловой системы.
-    if (!(await canWriteToVkCloudDir())) {
-      throw new Error(
-        Platform.OS === "android" && Number(Platform.Version) >= 30
-          ? "Нет доступа к папке Pictures/vkCloud. Выдайте разрешение «Доступ ко всем файлам» в настройках Android и повторите скачивание."
-          : "Нет доступа к памяти устройства. Разрешите запись в настройках приложения и повторите скачивание.",
-      );
-    }
-    destDir.create({ intermediates: true, idempotent: true });
+  // Не-медиа нельзя отдать MediaStore, поэтому запись идёт напрямую в
+  // Pictures/vkCloud. Проверяем доступ до скачивания, чтобы показать
+  // понятную ошибку, а не сырое исключение файловой системы.
+  if (!isMedia && !(await canWriteToVkCloudDir())) {
+    throw new Error(
+      Platform.OS === "android" && Number(Platform.Version) >= 30
+        ? "Нет доступа к папке Pictures/vkCloud. Выдайте разрешение «Доступ ко всем файлам» в настройках Android и повторите скачивание."
+        : "Нет доступа к памяти устройства. Разрешите запись в настройках приложения и повторите скачивание.",
+    );
+  }
+
+  // Проверка занятости имени через LegacyFS (без new Directory.create,
+  // который на Android 11+ может падать без MANAGE_EXTERNAL_STORAGE).
+  if (!isMedia) {
     const taken = await getCloudDownloadByName(fileName);
-    const nameBusy =
-      (taken && taken.doc_key !== docKey) || new File(destDir, fileName).exists;
+    const existingUri = `file://${VK_CLOUD_PATH}/${fileName}`;
+    let nameBusy = taken && taken.doc_key !== docKey;
+    if (!nameBusy) {
+      try {
+        const info = await LegacyFS.getInfoAsync(existingUri);
+        nameBusy = info.exists;
+      } catch {
+        nameBusy = false;
+      }
+    }
     if (nameBusy) {
       fileName = withDocSuffix(fileName, docKey ?? String(Date.now()));
     }
@@ -1297,30 +1382,46 @@ async function runDownloadDocToVkCloud(
             : "Нет доступа к памяти устройства. Разрешите запись в настройках приложения и повторите скачивание.",
         );
       }
-      const dir = new Directory(VK_CLOUD_DIR);
-      dir.create({ intermediates: true, idempotent: true });
-      const destFile = new File(dir, fileName);
-      try {
-        if (destFile.exists) destFile.delete();
-      } catch {}
-      // copy() асинхронный: без await проверка ниже видит ещё не созданный файл.
-      await downloaded.copy(destFile);
-
-      let copiedExists = false;
-      try {
-        const info = await LegacyFS.getInfoAsync(destFile.uri);
-        copiedExists = !!info.exists;
-      } catch {
-        copiedExists = false;
-      }
-      if (!copiedExists || !destFile.exists) {
-        throw new Error("Не удалось сохранить файл в Pictures/vkCloud");
-      }
-      saved = {
-        assetId: null,
-        localUri: normalizeLocalUri(destFile.uri),
+      // На Android 11+ первоисточник истины — нативное копирование через
+      // java.io.File, которое не ломается на несуществующих папках/файлах.
+      const nativeSaved = await copyFileToDirNative(
+        downloaded.uri,
+        VK_CLOUD_PATH,
         fileName,
-      };
+      );
+      if (nativeSaved !== null) {
+        saved = {
+          assetId: null,
+          localUri: normalizeLocalUri(nativeSaved),
+          fileName,
+        };
+      } else {
+        // Fallback на старый путь через expo-file-system (если нативного модуля нет).
+        const dir = new Directory(VK_CLOUD_DIR);
+        dir.create({ intermediates: true, idempotent: true });
+        const destFile = new File(dir, fileName);
+        try {
+          if (destFile.exists) destFile.delete();
+        } catch {}
+        // copy() асинхронный: без await проверка ниже видит ещё не созданный файл.
+        await downloaded.copy(destFile);
+
+        let copiedExists = false;
+        try {
+          const info = await LegacyFS.getInfoAsync(destFile.uri);
+          copiedExists = !!info.exists;
+        } catch {
+          copiedExists = false;
+        }
+        if (!copiedExists || !destFile.exists) {
+          throw new Error("Не удалось сохранить файл в Pictures/vkCloud");
+        }
+        saved = {
+          assetId: null,
+          localUri: normalizeLocalUri(destFile.uri),
+          fileName,
+        };
+      }
     }
 
     // Пустой local_uri сделал бы запись «скачано» призраком: файл на месте,

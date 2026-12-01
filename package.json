@@ -68,7 +68,9 @@
       "plugins",
       "app.json",
       "package.json",
-      "tsconfig.json"
+      "tsconfig.json",
+      "README.md",
+      "AGENTS.md"
     ],
     "exclude": [
       "**/build/**",
